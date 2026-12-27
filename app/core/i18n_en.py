@@ -460,6 +460,32 @@ EN = {
         'Already a source:',
     'Maximal {} Quellen, nicht hinzugefügt:':
         'At most {} sources, not added:',
+    'Achtung: Ordner ist schon als Quelle abgelegt:':
+        'Warning: folder is already a source:',
+    'Achtung: Ordner ist schon als Quelle abgelegt.':
+        'Warning: folder is already a source.',
+    'Ordner doppelt erfasst':
+        'Folder recorded twice',
+    '#{}: {} ({} erfasste Dateien)':
+        '#{}: {} ({} recorded files)',
+    'Neu:':
+        'New:',
+    'Vorhanden:':
+        'Existing:',
+    'Welche bleibt Quelle? Bei der neuen werden die Datenbankeinträge der vorhandenen entfernt (auch Markierungen und Entscheidungen). Deine Dateien bleiben unverändert.':
+        'Which one stays a source? With the new one, the database entries of the existing one are removed (including marks and decisions). Your files stay unchanged.',
+    'Vorhandene behalten':
+        'Keep existing',
+    'Neue verwenden':
+        'Use new one',
+    'Diese beiden Quellen erfassen dieselben Dateien:':
+        'These two sources cover the same files:',
+    'Welche bleibt Quelle? Die Datenbankeinträge der anderen werden entfernt (auch Markierungen und Entscheidungen). Deine Dateien bleiben unverändert.':
+        'Which one stays a source? The database entries of the other are removed (including marks and decisions). Your files stay unchanged.',
+    '#{} behalten':
+        'Keep #{}',
+    'Rot: Ordner doppelt erfasst. Doppelklick wählt, welche Quelle bleibt.':
+        'Red: folder recorded twice. Double-click to choose which source stays.',
     'Quellverzeichnis wählen':
         'Choose source folder',
     'Quelle #{} entfernen?\n{:,} zugehörige Medien werden aus der DB entfernt (FK CASCADE).':

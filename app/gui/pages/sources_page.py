@@ -6,9 +6,9 @@ import sqlite3
 
 import os
 
-from PySide6.QtCore import QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QFileDialog, QHBoxLayout, QMessageBox, QPushButton, QSpinBox,
+    QFileDialog, QHBoxLayout, QLabel, QMessageBox, QPushButton, QSpinBox,
     QVBoxLayout, QWidget,
 )
 
@@ -19,14 +19,11 @@ from app.gui.app_context import AppContext
 from app.gui.widgets.drop_zone import DropZone
 from app.gui.widgets.paged_table import PagedTable
 from app.core.i18n import tr
+from app.security import defects
 from app.gui.widgets.tag_sources import offer_tag
-from app.organize import tag_folder
+from app.organize import overlap, tag_folder
 
 MAX_SOURCES = 20
-
-
-def _path_key(path: str) -> str:
-    return os.path.normcase(os.path.normpath(path))
 
 
 def _dropped_folders(event) -> list[str]:
@@ -53,7 +50,17 @@ class SourcesPage(QWidget):
              (tr("Aktiv"), lambda r: tr("ja") if r[6] else tr("nein"), 60),
              (tr("Erfasst"), lambda r: tr("✓ {} Dateien").format(r[7]) if r[7] else "–", 130)],
             page_size=MAX_SOURCES)
+        self._flagged: set[int] = set()
+        self._red: set[int] = set()
+        self.lbl_overlap = QLabel(tr("Rot: Ordner doppelt erfasst. Doppelklick wählt, "
+                                     "welche Quelle bleibt."))
+        self.lbl_overlap.setStyleSheet(f"color: {defects.RED}; font-weight: bold;")
+        lay.addWidget(self.lbl_overlap)
         lay.addWidget(self.table)
+        self.table.model.row_color = lambda r: (
+            (defects.RED, defects.ON_RED) if r[0] in self._red else None)
+        self.table.rowActivated.connect(self._resolve)
+        self._mark_overlaps()
         self.drop_zone = DropZone(self.table.view)
         self.setAcceptDrops(True)
 
@@ -94,7 +101,13 @@ class SourcesPage(QWidget):
                                       " source_id=?", (s.id,)).fetchone()[0]) for s in srcs[offset:offset + limit]]
         return rows, total
 
+    def _mark_overlaps(self) -> None:
+        nested = overlap.overlapping_ids(self.ctx.repos.sources.list_all())
+        self._red = nested | self._flagged
+        self.lbl_overlap.setVisible(bool(nested))
+
     def refresh(self) -> None:
+        self._mark_overlaps()
         self.table.reload()
         self.drop_zone.place()
 
@@ -150,29 +163,107 @@ class SourcesPage(QWidget):
             self._add_folders([folder])
 
     def _add_folders(self, folders: list[str]) -> None:
-        sources = self.ctx.repos.sources.list_all()
-        known = {_path_key(s.root_path) for s in sources}
-        count = len(sources)
         duplicates, over_limit = [], []
+        duplicate_ids: set[int] = set()
         for folder in folders:
-            if _path_key(folder) in known:
+            sources = self.ctx.repos.sources.list_all()
+            same = [s for s in sources if overlap.same_folder(folder, s.root_path)]
+            if same:
                 duplicates.append(folder)
-            elif count >= MAX_SOURCES:
+                duplicate_ids.add(same[0].id)
+                continue
+            nested = [s for s in sources if overlap.overlaps(folder, s.root_path)]
+            if len(sources) - len(nested) >= MAX_SOURCES:
                 over_limit.append(folder)
-            else:
-                self._add_folder(folder, priority=count + 1)
-                known.add(_path_key(folder))
-                count += 1
-        self.refresh()
+            elif not nested:
+                self._add_folder(folder, priority=len(sources) + 1)
+            elif self._ask_replace(folder, nested):
+                if self._remove_sources(nested):
+                    self._add_folder(folder, priority=min(s.priority for s in nested))
+        self._flag(duplicate_ids)
         notes = []
         if duplicates:
-            notes.append(tr("Bereits als Quelle vorhanden:") + "\n"
+            notes.append(tr("Achtung: Ordner ist schon als Quelle abgelegt:") + "\n"
                          + "\n".join(duplicates))
         if over_limit:
             notes.append(tr('Maximal {} Quellen, nicht hinzugefügt:').format(MAX_SOURCES)
                          + "\n" + "\n".join(over_limit))
         if notes:
             QMessageBox.warning(self, tr("Quellen"), "\n\n".join(notes))
+        self._flag(set())
+
+    # ------------------------------------------------------------------ Overlap
+    def _flag(self, source_ids: set[int]) -> None:
+        """Show these rows red in addition to the overlapping ones."""
+        self._flagged = source_ids
+        self.refresh()
+
+    def _describe(self, source) -> str:
+        return tr('#{}: {} ({} erfasste Dateien)').format(
+            source.id, source.root_path,
+            f"{self.ctx.repos.media.count(source.id):,}".replace(",", "."))
+
+    def _choose(self, text: str, first: str, second: str) -> int | None:
+        """0 or 1 for the chosen button, None for cancel."""
+        box = QMessageBox(QMessageBox.Warning, tr("Ordner doppelt erfasst"),
+                          text, parent=self)
+        box.setTextFormat(Qt.PlainText)
+        buttons = [box.addButton(first, QMessageBox.AcceptRole),
+                   box.addButton(second, QMessageBox.DestructiveRole)]
+        cancel = box.addButton(tr("Abbrechen"), QMessageBox.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        clicked = box.clickedButton()
+        return buttons.index(clicked) if clicked in buttons else None
+
+    def _ask_replace(self, folder: str, existing: list) -> bool:
+        self._flag({s.id for s in existing})
+        text = "\n\n".join([
+            tr("Achtung: Ordner ist schon als Quelle abgelegt."),
+            tr("Neu:") + "\n" + folder,
+            tr("Vorhanden:") + "\n" + "\n".join(map(self._describe, existing)),
+            tr("Welche bleibt Quelle? Bei der neuen werden die Datenbankeinträge "
+               "der vorhandenen entfernt (auch Markierungen und Entscheidungen). "
+               "Deine Dateien bleiben unverändert.")])
+        return self._choose(text, tr("Vorhandene behalten"),
+                            tr("Neue verwenden")) == 1
+
+    def _resolve(self, row) -> None:
+        """Double click on a red row: pick which of two sources stays."""
+        source = self.ctx.repos.sources.get(row[0])
+        other = next((s for s in self.ctx.repos.sources.list_all()
+                      if s.id != source.id
+                      and overlap.overlaps(s.root_path, source.root_path)), None)
+        if other is None:
+            return
+        text = "\n\n".join([
+            tr("Diese beiden Quellen erfassen dieselben Dateien:"),
+            self._describe(source) + "\n" + self._describe(other),
+            tr("Welche bleibt Quelle? Die Datenbankeinträge der anderen werden "
+               "entfernt (auch Markierungen und Entscheidungen). "
+               "Deine Dateien bleiben unverändert.")])
+        choice = self._choose(text, tr('#{} behalten').format(source.id),
+                              tr('#{} behalten').format(other.id))
+        if choice is not None:
+            self._remove_sources([other if choice == 0 else source])
+            self.refresh()
+
+    def _remove_sources(self, sources: list) -> bool:
+        if scan_running(self):
+            QMessageBox.information(self, tr("Quellen"),
+                                    tr("Bitte erst den laufenden Scan beenden."))
+            return False
+        try:
+            backup_database(self.ctx.con,
+                            os.path.join(self.ctx.paths.data_dir, "backup"))
+        except (OSError, sqlite3.Error) as error:
+            QMessageBox.warning(self, tr("Quellen"),
+                                tr('Sicherung fehlgeschlagen, nichts geändert:\n{}').format(error))
+            return False
+        for source in sources:
+            self.ctx.repos.sources.delete(source.id)
+        return True
 
     def _add_folder(self, folder: str, priority: int) -> None:
         vi = volume_info(folder)
