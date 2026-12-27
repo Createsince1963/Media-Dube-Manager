@@ -11,6 +11,7 @@ import os
 import sqlite3
 from typing import Iterator
 
+from app.duplicates.scoring import select_original
 from app.core.models import (
     MediaFile, MediaKind, FileStatus, Source, ScanJob,
     ScanStatus, ScanPhase, DuplicateGroup, DuplicateCategory,
@@ -134,6 +135,8 @@ class MediaRepo:
                  FileStatus.PRESENT.value, job_id, job_id))
             return int(cur.lastrowid), True, True
         changed = (r["size"] != size) or (abs(r["mtime"] - mtime) > 1.0)
+        if changed:
+            self._invalidate_content(int(r["id"]))
         if changed or r["status"] != FileStatus.PRESENT.value:
             self.con.execute(
                 "UPDATE media_files SET size=?, mtime=?, status=?, last_scan_job=?,"
@@ -141,6 +144,31 @@ class MediaRepo:
                 (size, mtime, FileStatus.PRESENT.value, job_id, full_path, r["id"]))
             return int(r["id"]), False, changed
         return int(r["id"]), False, False
+
+    def _invalidate_content(self, file_id: int) -> None:
+        """Drop everything derived from the old content of a changed file.
+
+        No commit here: the caller owns the transaction.
+        """
+        for table in ("file_hashes", "perceptual_hashes", "lsh_bands",
+                      "media_metadata"):
+            self.con.execute(f"DELETE FROM {table} WHERE file_id=?",
+                             (file_id,))
+        self.con.execute(
+            "UPDATE media_files SET width=0, height=0, duration_s=0,"
+            " thumb_key='' WHERE id=?", (file_id,))
+        GroupRepo(self.con).drop_member(file_id)
+
+    def present_ids(self, source_id: int) -> list[int]:
+        return [r[0] for r in self.con.execute(
+            "SELECT id FROM media_files WHERE source_id=? AND status='present'",
+            (source_id,))]
+
+    def restore_present(self, file_ids: list[int]) -> None:
+        with self.con:
+            self.con.executemany(
+                "UPDATE media_files SET status='present' WHERE id=?",
+                [(i,) for i in file_ids])
 
     def upsert_batch(self, rows: list[tuple]) -> list[tuple[int, bool, bool]]:
         """rows: (source_id, rel_path, full_path, kind, size, mtime, job_id)."""
@@ -432,6 +460,77 @@ class GroupRepo:
         return self.con.execute(
             "SELECT * FROM duplicate_groups WHERE id=?", (group_id,)).fetchone()
 
+    def replace_members(self, group_id: int, category: DuplicateCategory,
+                        fingerprint: str, member_ids: set[int],
+                        sources_by_id: dict) -> None:
+        """New member set: keep the id, reset the decision (needs review)."""
+        row = self.get(group_id)
+        original = row["original_file_id"]
+        if original not in member_ids:
+            marks = ",".join("?" * len(member_ids))
+            files = [_row_to_file(r) for r in self.con.execute(
+                f"SELECT * FROM media_files WHERE id IN ({marks})",
+                list(member_ids))]
+            original = select_original(files, sources_by_id)
+        with self.con:
+            self.con.execute(
+                "DELETE FROM duplicate_members WHERE group_id=?", (group_id,))
+            self.con.executemany(
+                "INSERT INTO duplicate_members (group_id, file_id, role)"
+                " VALUES (?,?,?)",
+                [(group_id, f, "original" if f == original else "member")
+                 for f in sorted(member_ids)])
+            self.con.execute(
+                "UPDATE duplicate_groups SET category=?, fingerprint=?,"
+                " original_file_id=?, decision=NULL, ai_rationale=''"
+                " WHERE id=?",
+                (category.value, fingerprint, original, group_id))
+
+    def retire(self, group_id: int) -> None:
+        """Remove an obsolete group; keep it if it has decision history."""
+        history = self.con.execute(
+            "SELECT 1 FROM user_decisions WHERE group_id=? LIMIT 1",
+            (group_id,)).fetchone()
+        if history:
+            self.con.execute(
+                "UPDATE duplicate_groups SET decision='superseded'"
+                " WHERE id=?", (group_id,))
+        else:
+            self.con.execute(
+                "DELETE FROM duplicate_groups WHERE id=?", (group_id,))
+        self.con.commit()
+
+    def drop_member(self, file_id: int) -> None:
+        """Take a changed file out of its groups (caller commits)."""
+        for gid in self.group_ids_for_file(file_id):
+            self.con.execute(
+                "DELETE FROM duplicate_members WHERE group_id=? AND file_id=?",
+                (gid, file_id))
+            left = self.file_ids(gid)
+            history = self.con.execute(
+                "SELECT 1 FROM user_decisions WHERE group_id=? LIMIT 1",
+                (gid,)).fetchone()
+            if len(left) < 2:
+                if history:
+                    self.con.execute(
+                        "UPDATE duplicate_groups SET decision='superseded'"
+                        " WHERE id=?", (gid,))
+                else:
+                    self.con.execute(
+                        "DELETE FROM duplicate_groups WHERE id=?", (gid,))
+                continue
+            row = self.get(gid)
+            original = row["original_file_id"]
+            if original not in left:
+                original = min(left)
+            self.con.execute(
+                "UPDATE duplicate_groups SET original_file_id=?, decision=NULL"
+                " WHERE id=?", (original, gid))
+            self.con.execute(
+                "UPDATE duplicate_members SET role=CASE WHEN file_id=? THEN"
+                " 'original' ELSE 'member' END WHERE group_id=?",
+                (original, gid))
+
     def set_original(self, group_id: int, file_id: int) -> None:
         with self.con:
             self.con.execute(
@@ -523,6 +622,8 @@ class DecisionRepo:
 class ScanJobRepo:
     def __init__(self, con: sqlite3.Connection) -> None:
         self.con = con
+        # Set by a worker thread: cancel without a second DB writer.
+        self.cancel_event = None
 
     def create(self, source_id: int | None) -> int:
         cur = self.con.execute(
@@ -534,7 +635,10 @@ class ScanJobRepo:
     def get(self, job_id: int) -> ScanJob | None:
         r = self.con.execute(
             "SELECT * FROM scan_jobs WHERE id=?", (job_id,)).fetchone()
-        return self._to_job(r) if r else None
+        job = self._to_job(r) if r else None
+        if job and self.cancel_event is not None and self.cancel_event.is_set():
+            job.cancel_requested = True
+        return job
 
     def list_recent(self, limit: int = 50) -> list[ScanJob]:
         return [self._to_job(r) for r in self.con.execute(

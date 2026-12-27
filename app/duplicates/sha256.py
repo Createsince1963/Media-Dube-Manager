@@ -21,9 +21,9 @@ from typing import Callable
 from app.core.config import AppConfig
 from app.core.models import DuplicateCategory, ScanStatus, ScanPhase
 from app.database.repositories import Repositories
-from app.duplicates.scoring import select_original
+from app.duplicates.groups import sync_groups
 
-_CANCEL_EVERY = 32           # Dateien zwischen zwei Cancel-Prüfungen
+_CANCEL_EVERY = 1            # Dateien zwischen zwei Cancel-Prüfungen
 
 ProgressFn = Callable[[int, int], None]   # (processed, total)
 
@@ -133,37 +133,14 @@ def stage_a(repos: Repositories, config: AppConfig,
         repos.jobs.set_status(job_id, ScanStatus.CANCELLED, ScanPhase.HASH)
         return []
 
-    # ------------------------------------------------------------ paaren
-    # Vorfilter über den Size-Index: nur gleiche Größe wird gepaart.
-    sizes: dict[int, list[int]] = {}
-    for (size,) in repos.con.execute(
-            "SELECT DISTINCT size FROM file_hashes WHERE sha256 != ''"):
-        ids = repos.hashes.candidates_by_size(size)
-        if len(ids) >= 2:
-            sizes[size] = ids
-
-    existing_fps = {r[0] for r in repos.con.execute(
-        "SELECT fingerprint FROM duplicate_groups WHERE category='A'")}
-
-    created: list[int] = []
-    sources_by_id = {s.id: s for s in repos.sources.list_all()}
-    for size, ids in sizes.items():
-        members = [repos.media.get(fid) for fid in ids]
-        members = [m for m in members if m is not None]
-        if len(members) < 2:
-            continue
-        by_sha: dict[str, list] = {}
-        for m in members:
-            row = repos.hashes.get(m.id)
-            if row and row["sha256"]:
-                by_sha.setdefault(row["sha256"], []).append(m)
-        for sha, group in by_sha.items():
-            if len(group) < 2 or sha in existing_fps:
-                continue
-            ids_g = [m.id for m in group]
-            original = select_original(group, sources_by_id)
-            gid = repos.groups.create(DuplicateCategory.A_EXACT, sha, ids_g,
-                                      original_file_id=original)
-            created.append(gid)
-            existing_fps.add(sha)
-    return created
+    # ------------------------------------------------------------ group
+    by_sha: dict[str, list[int]] = {}
+    hashed: set[int] = set()
+    for row in repos.con.execute(
+            "SELECT file_id, sha256 FROM file_hashes WHERE sha256 != ''"):
+        by_sha.setdefault(row["sha256"], []).append(row["file_id"])
+        hashed.add(row["file_id"])
+    clusters = [(DuplicateCategory.A_EXACT, sha, ids)
+                for sha, ids in by_sha.items() if len(ids) >= 2]
+    created = sync_groups(repos, clusters, {DuplicateCategory.A_EXACT}, hashed)
+    return [gid for gid, _category in created]

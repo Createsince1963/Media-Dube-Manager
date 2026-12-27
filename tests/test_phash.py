@@ -161,9 +161,10 @@ class TestStageBc:
         stats = stage_bc(repos, config)
         assert stats["computed"] == 4
         assert stats["groups_b"] >= 1
-        # far.png hat eigene Bänder, nicht im Bucket der anderen
-        total = repos.groups.count()
-        assert total >= 2
+        # One group for the three variants of the motif, far.png stays out
+        rows = repos.groups.list_paged(0, 10)[0]
+        assert len(rows) == 1
+        assert len(repos.groups.file_ids(rows[0]["id"])) == 3
 
     def test_cache_skips_existing(self, repos, config, tmp_path):
         base = _gradient_img()

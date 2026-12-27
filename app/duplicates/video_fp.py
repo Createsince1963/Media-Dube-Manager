@@ -28,7 +28,7 @@ from app.core.config import AppConfig
 from app.core.models import (DuplicateCategory, MediaKind, ScanStatus,
                              ScanPhase)
 from app.database.repositories import Repositories
-from app.duplicates.scoring import select_original
+from app.duplicates.groups import sync_groups
 
 _CANCEL_EVERY = 8           # Videos zwischen Cancel-Prüfungen (teuer)
 
@@ -126,42 +126,36 @@ def _resize_9x8(g: np.ndarray) -> np.ndarray:
 
 def frame_hashes(path: str, ffmpeg_exe: str, n_samples: int,
                  duration: float = 0.0, width: int = 32) -> list[int]:
-    """N gleichmäßig über die Dauer verteilte Frames → dHash je Frame.
+    """dHash of N frames spread evenly over the whole video.
 
-    ffmpeg: ``select`` auf die N gleichmäßigen Frame-Indizes (duration-
-    bekannt) + ``scale=width:-2`` + rawvideo-Pipe (rgb24). Fallback ohne
-    Dauer: fps-Filter mit n/duration≈1 Hz. Subprocess als Argument-Liste.
+    One seek per sample: independent of the frame rate, and no frames are
+    duplicated by the muxer. Frames are scaled to a fixed width x width
+    square, so the byte size does not depend on the aspect ratio.
     """
-    if duration > 0 and n_samples > 0:
-        # Expressions mit '+' verknüpfen: select-Filter darf keine
-        # Zeilenumbrüche enthalten (Windows-Subprocess-Args werden nicht
-        # gecleaned — 'eq(n,0),\r\n...' → "Invalid chars").
-        idx = "+".join(
-            f"eq(n\\,{int(round(i * (duration * 25) / max(1, n_samples)))})"
-            for i in range(n_samples))
-        sel = f"select='{idx}',scale={width}:-2"
-    else:
-        sel = f"fps=1,scale={width}:-2"
-    cmd = [ffmpeg_exe, "-v", "error", "-i", path,
-           "-vf", sel, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
-    timeout = 60 + max(1, n_samples) * 5
-    try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=timeout,
-                              stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    if proc.returncode != 0 or not proc.stdout:
-        return []
-    frame_bytes = width * (width // 2) * 3
-    if frame_bytes <= 0:
-        return []
-    raw = proc.stdout
+    count = max(1, n_samples)
+    times = ([(i + 0.5) * duration / count for i in range(count)]
+             if duration > 0 else [0.0])
+    frame_bytes = width * width * 3
     out: list[int] = []
-    for off in range(0, len(raw) - frame_bytes + 1, frame_bytes):
-        chunk = raw[off:off + frame_bytes]
-        arr = np.frombuffer(chunk, dtype=np.uint8).reshape(width, width // 2, 3)
-        out.append(_dhash_array(arr))
-    return out[:n_samples] if n_samples else out
+    for t in times:
+        cmd = [ffmpeg_exe, "-v", "error", "-ss", f"{t:.3f}", "-i", path,
+               "-frames:v", "1", "-vf", f"scale={width}:{width}",
+               "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=60,
+                                  stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        if proc.returncode != 0:
+            return []
+        if len(proc.stdout) < frame_bytes:
+            if out:           # past the last frame (low frame rate)
+                out.append(out[-1])
+            continue
+        frame = np.frombuffer(proc.stdout[:frame_bytes], dtype=np.uint8)
+        out.append(_dhash_array(frame.reshape(width, width, 3)))
+    # too few samples is not a usable fingerprint
+    return out if len(out) * 2 >= len(times) else []
 
 
 # ------------------------------------------------------------------ Stage D
@@ -196,7 +190,6 @@ def stage_d(repos: Repositories, config: AppConfig,
         repos.jobs.set_status(job_id, ScanStatus.RUNNING, ScanPhase.VIDEO)
 
     probed = hashed = errors = 0
-    sources_by_id = {s.id: s for s in repos.sources.list_all()}
 
     videos = list(repos.media.iter_all(kind=MediaKind.VIDEO, only_present=True))
     # Bereits gefingerprintete (duration>0 + Metadaten gesetzt) überspringen.
@@ -216,7 +209,8 @@ def stage_d(repos: Repositories, config: AppConfig,
         buckets.setdefault(key, []).append(m)
 
     # ------------------------------------------------------------ fingerprint
-    groups_d = 0
+    clusters = []
+    evaluated: set[int] = set()
     for i, (key, members) in enumerate(sorted(buckets.items())):
         if job_id is not None and i % _CANCEL_EVERY == 0:
             job = repos.jobs.get(job_id)
@@ -228,6 +222,12 @@ def stage_d(repos: Repositories, config: AppConfig,
                         "cancelled": True}
         fps: dict[int, VideoFingerprint] = {}
         for m in members:
+            job = repos.jobs.get(job_id) if job_id is not None else None
+            if job and job.cancel_requested:
+                repos.jobs.set_status(job_id, ScanStatus.CANCELLED,
+                                      ScanPhase.VIDEO)
+                return {"probed": probed, "hashed": hashed, "groups_d": 0,
+                        "errors": errors, "cancelled": True}
             info = _probe_cached(m, repos, config)
             if not info:
                 errors += 1
@@ -245,6 +245,7 @@ def stage_d(repos: Repositories, config: AppConfig,
                                   info["height"], info["codec"], hashes)
             hashed += 1
             fps[m.id] = fp
+            evaluated.add(m.id)
             if on_progress is not None:
                 on_progress(hashed, len(todo) or 1)
         # gleiche Frame-Hash-Folge → Gruppe D
@@ -254,14 +255,12 @@ def stage_d(repos: Repositories, config: AppConfig,
             if fp is not None:
                 by_fp.setdefault(fp.to_hex(), []).append(m)
         for _hex, group in by_fp.items():
-            if len(group) < 2:
-                continue
-            original = select_original(group, sources_by_id)
-            repos.groups.create(DuplicateCategory.D_VIDEO, _hex,
-                                [m.id for m in group],
-                                original_file_id=original)
-            groups_d += 1
-    return {"probed": probed, "hashed": hashed, "groups_d": groups_d,
+            if len(group) >= 2:
+                clusters.append((DuplicateCategory.D_VIDEO, _hex,
+                                 [m.id for m in group]))
+    created = sync_groups(repos, clusters, {DuplicateCategory.D_VIDEO},
+                          evaluated)
+    return {"probed": probed, "hashed": hashed, "groups_d": len(created),
             "errors": errors}
 
 

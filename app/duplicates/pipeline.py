@@ -63,8 +63,12 @@ def run_pipeline(repos: Repositories, config: AppConfig,
             summary["cancelled_at"] = ScanPhase.ENUMERATE.value
             break
         summary["sources"] += 1
+        was_present = repos.media.present_ids(source.id)
         repos.media.mark_missing_pass(source.id)
         res = walk_source(source, job_id, repos, config)
+        if res.cancelled:
+            # Files not visited yet are unknown, not missing.
+            repos.media.restore_present(was_present)
         summary["found"] += res.found
         summary["new"] += res.new
         summary["changed"] += res.changed

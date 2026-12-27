@@ -90,6 +90,7 @@ class ScanWorker(QThread):
         con = connect(self._db_path, busy)
         try:
             repos = Repositories(con)
+            repos.jobs.cancel_event = self._cancel
             # Vorab gesammelte cancel()-Aufrufe anwenden (eigene Verbindung
             # wäre ein zweiter WAL-Writer → Lock). Danach Flag-Reset für
             # eventuelle weitere Läufe.

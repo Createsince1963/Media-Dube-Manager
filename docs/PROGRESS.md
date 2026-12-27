@@ -88,10 +88,18 @@ kosmetisch, kein Test-Fehler.
 - **Volllsuite GRÜN: 182 passed / 1 skipped** (exit 3221226505 = Qt-Shutdown-
   Abort, kosmetisch).
 
+**GitHub-Init + First Commit**
+- `git init` (lokales Repo; gh-CLI fehlt → Remote-Push später), 85 Dateien
+  / 11.683 Insertions (perf/, perf_db/, data/, cache/, logs/, config/,
+  .claude/ via .gitignore ausgeschlossen). Commit `ee24d06`
+  "Media Duplicate Manager 0.2.0 — Fundament + Pipeline + GUI + Review-
+  Fix-Welle", Working-Tree clean.
+
 **Offen**
-- Perf 60k Auswertung → Morgenbericht §7 (Pairing-Sweep läuft, ~960k E-
-  Gruppen bei 3 Motiven, Bucket-Limit-50-Explosion)
-- GitHub-Init + First Commit, Morgen-Report final
+- Perf 60k Auswertung → Morgenbericht §7 (Pairing-Sweep läuft, ~982k E-
+  Gruppen bei 3 Motiven, Bucket-Limit-50-Explosion; finale Bilanz →
+  Task-Output b3oswbozl)
+- Morgen-Report final (nach Perf-Bilanz)
 
 ## 2026-12-27 · Rolle: Integration Lead (Claude) · Runde 2.5 — B-Gruppen-Diagnose
 

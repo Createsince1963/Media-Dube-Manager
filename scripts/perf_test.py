@@ -154,15 +154,23 @@ def main() -> None:
     ap.add_argument("--db-dir", default=os.path.join(ROOT, "perf_db"))
     ap.add_argument("--fresh", action="store_true",
                     help="Testdatensatz neu erzeugen")
+    ap.add_argument("--skip-enum", action="store_true",
+                    help="Resume: bestehende DB + Source/Job wiederverwenden, "
+                         "Enumerate+stage_a+Phasen-Reset überspringen, nur "
+                         "stage_bc/stage_d + Bilanz (für abgebrochene Sweeps)")
     a = ap.parse_args()
 
     os.makedirs(a.db_dir, exist_ok=True)
     db_path = os.path.join(a.db_dir, "app.db")
-    if os.path.isfile(db_path):
+    if os.path.isfile(db_path) and not a.skip_enum:
         os.remove(db_path)
 
     # ------------------------------------------------------------ erzeugen
-    if a.fresh or not os.path.isdir(a.out) or not os.listdir(a.out):
+    if a.skip_enum:
+        made = len([f for f in os.listdir(a.out)
+                    if os.path.isfile(os.path.join(a.out, f))])
+        print(f"DATENSATZ  {made} Dateien (vorhanden)")
+    elif a.fresh or not os.path.isdir(a.out) or not os.listdir(a.out):
         t0 = time.perf_counter()
         made = generate_dataset(a.out, a.images, a.groups, a.seed, a.videos)
         t_gen = time.perf_counter() - t0
@@ -178,24 +186,32 @@ def main() -> None:
     run_migrations(con)
     repos = Repositories(con)
     config = AppConfig.load(os.path.join(ROOT, "config", "app.json"))
-    src = attach_source(repos, "Perf", a.out)
-    job_id = repos.jobs.create(src.id)
-    src = repos.sources.get(src.id)
 
     phases: dict[str, float] = {}
 
-    t = time.perf_counter()
-    res = walk_source(src, job_id, repos, config)
-    phases["enumerate"] = time.perf_counter() - t
-    print(f"ENUMERATE  found={res.found} new={res.new} changed={res.changed}"
-          f" errors={res.errors} cancelled={res.cancelled}"
-          f"  {phases['enumerate']:,.1f}s "
-          f"({res.found / max(phases['enumerate'], 1e-9):,.0f} Dateien/s)")
+    if a.skip_enum:
+        src = repos.sources.list_all()[0]
+        job_id = repos.jobs.list_recent(1)[0].id
+        n_files_resume = con.execute(
+            "SELECT COUNT(*) FROM media_files").fetchone()[0]
+        print(f"RESUME    Source={src.id} Job={job_id} Files={n_files_resume}")
+    else:
+        src = attach_source(repos, "Perf", a.out)
+        job_id = repos.jobs.create(src.id)
+        src = repos.sources.get(src.id)
 
-    t = time.perf_counter()
-    a_created = stage_a(repos, config, job_id=job_id)
-    phases["stage_a"] = time.perf_counter() - t
-    print(f"STAGE_A    Gruppen={len(a_created)}  {phases['stage_a']:,.1f}s")
+        t = time.perf_counter()
+        res = walk_source(src, job_id, repos, config)
+        phases["enumerate"] = time.perf_counter() - t
+        print(f"ENUMERATE  found={res.found} new={res.new} changed={res.changed}"
+              f" errors={res.errors} cancelled={res.cancelled}"
+              f"  {phases['enumerate']:,.1f}s "
+              f"({res.found / max(phases['enumerate'], 1e-9):,.0f} Dateien/s)")
+
+        t = time.perf_counter()
+        a_created = stage_a(repos, config, job_id=job_id)
+        phases["stage_a"] = time.perf_counter() - t
+        print(f"STAGE_A    Gruppen={len(a_created)}  {phases['stage_a']:,.1f}s")
 
     t = time.perf_counter()
     bc = stage_bc(repos, config, job_id=job_id)

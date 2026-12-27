@@ -6,9 +6,10 @@ pHash (32×32 Grau → DCT-II → tiefes 8×8 ohne DC → Median → 64 Bit) —
 beide als unsigned 64-Bit-Integers. Keine imagehash-Dependency.
 
 ``stage_bc`` berechnet fehlende Hashes, indiziert LSH-Bänder und paart:
-  Hamming ≤ identical_max_hamming → Kategorie B (visuell identisch)
-  Hamming ≤ similar_max_hamming   → Kategorie C (ähnlich)
-  Bucket-Limit überschritten      → Kandidat Kategorie E (Muster-Falle)
+  One group per motif (see ``_cluster``):
+  all members ≤ identical_max_hamming from the leader → category B
+  otherwise ≤ similar_max_hamming                      → category C
+  more members than bucket_limit                       → category E
 """
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ from PIL import Image
 from app.core.config import AppConfig
 from app.core.models import DuplicateCategory, ScanStatus, ScanPhase
 from app.database.repositories import Repositories
-from app.duplicates.scoring import select_original
+from app.duplicates.groups import sync_groups
 
 Image.MAX_IMAGE_PIXELS = None     # große Aufnahmen nicht hart blockieren
 
@@ -119,11 +120,7 @@ def stage_bc(repos: Repositories, config: AppConfig,
     Cache: Images mit vorhandenem perceptual_hashes-Eintrag werden
     übersprungen (Bänder bleiben bestehen).
 
-    Kandidatenpaar (a, b) mit Hamming ≤ identical_max_hamming → Kategorie B;
-    ≤ similar_max_hamming → Kategorie C. Ein Band-Bucket > bucket_limit →
-    Kandidaten des Paares werden als Kategorie E markiert (Prüfung).
-    Ein File-Paar landet nur in der besten Kategorie (A/B/C), die noch
-    nicht in einer Gruppe existiert.
+    Grouping: one group per motif, see ``_cluster``.
 
     Gibt Summary-Zähler zurück: {computed, groups_b, groups_c, groups_e}.
     """
@@ -154,61 +151,72 @@ def stage_bc(repos: Repositories, config: AppConfig,
     if job_id is not None:
         repos.jobs.set_status(job_id, ScanStatus.RUNNING, ScanPhase.PHASH)
 
-    # ------------------------------------------------------------ paaren
-    # Kandidaten-Sweep: je Image die LSH-Band-Buckets; nur Paare (fid, cid)
-    # mit cid > fid werden betrachtet (jedes Paar genau einmal).
-    hashes: dict[int, int] = {}
-    for fid, _d, p in repos.phash.iter_all():
-        hashes[fid] = p
-
-    known_pairs: set[frozenset] = set()
-    for r in repos.con.execute(
-            "SELECT a.file_id, b.file_id FROM duplicate_members a"
-            " JOIN duplicate_members b ON a.group_id=b.group_id"
-            " AND a.file_id < b.file_id"):
-        known_pairs.add(frozenset((r[0], r[1])))
-
+    # ------------------------------------------------------------ cluster
     stats: dict[str, int] = {"computed": computed, "groups_b": 0,
                              "groups_c": 0, "groups_e": 0}
-    sources_by_id = {s.id: s for s in repos.sources.list_all()}
-
-    for fid in sorted(hashes):
-        p = hashes[fid]
-        candidates = repos.lsh.find_candidates(p, exclude_file_id=fid)
-        for cid in candidates:
-            if cid < fid:
-                continue        # Paar wurde (cid, fid) bereits behandelt
-            pair = frozenset((fid, cid))
-            if pair in known_pairs:
-                continue
-            other = hashes.get(cid)
-            if other is None:
-                continue
-            h = hamming64(p, other)
-            if h <= identical_max:
-                cat = DuplicateCategory.B_IDENTICAL
-            elif h <= similar_max:
-                cat = DuplicateCategory.C_SIMILAR
-            else:
-                continue
-            # Bucket-Limit: Bucket-Explosion (Muster-Falle) → Kategorie E
-            limited = repos.lsh.bucket_limit(p, bucket_limit,
-                                             exclude_file_id=fid)
-            if limited is None:
-                cat = DuplicateCategory.E_MANUAL
-            mf_a = repos.media.get(fid)
-            mf_b = repos.media.get(cid)
-            if mf_a is None or mf_b is None:
-                continue
-            original = select_original([mf_a, mf_b], sources_by_id)
-            fingerprint = f"{p:016x}"
-            repos.groups.create(cat, fingerprint, [fid, cid],
-                                original_file_id=original)
-            known_pairs.add(pair)
-            if cat == DuplicateCategory.B_IDENTICAL:
-                stats["groups_b"] += 1
-            elif cat == DuplicateCategory.C_SIMILAR:
-                stats["groups_c"] += 1
-            else:
-                stats["groups_e"] += 1
+    clusters, evaluated = _cluster(repos, identical_max, similar_max,
+                                   bucket_limit, job_id)
+    if clusters is None:
+        repos.jobs.set_status(job_id, ScanStatus.CANCELLED, ScanPhase.PHASH)
+        stats["cancelled"] = True
+        return stats
+    categories = {DuplicateCategory.B_IDENTICAL, DuplicateCategory.C_SIMILAR,
+                  DuplicateCategory.E_MANUAL}
+    for _gid, category in sync_groups(repos, clusters, categories, evaluated):
+        stats[f"groups_{category.value.lower()}"] += 1
     return stats
+
+
+def _cluster(repos: Repositories, identical_max: int, similar_max: int,
+             bucket_limit: int, job_id: int | None):
+    """One cluster per motif (leader clustering over LSH candidates).
+
+    An image joins the nearest leader within ``similar_max``, otherwise it
+    becomes a leader itself. Comparing with leaders only avoids chaining
+    (a~b~c with a unlike c) and the quadratic number of pairs. Exact copies
+    are represented by one file, they are covered by category A.
+
+    Returns (clusters, evaluated file ids), or (None, set()) on cancel.
+    """
+    hashes = {fid: p & 0xFFFFFFFFFFFFFFFF
+              for fid, _d, p in repos.phash.iter_all()}
+    shas = {r[0]: r[1] for r in repos.con.execute(
+        "SELECT file_id, sha256 FROM file_hashes WHERE sha256 != ''")}
+    seen_sha: set[str] = set()
+    bands: dict[tuple[int, int], list[int]] = {}
+    members: dict[int, list[tuple[int, int]]] = {}
+    for i, fid in enumerate(sorted(hashes)):
+        if job_id is not None and i % _CANCEL_EVERY == 0:
+            job = repos.jobs.get(job_id)
+            if job and job.cancel_requested:
+                return None, set()
+        sha = shas.get(fid)
+        if sha is not None:
+            if sha in seen_sha:
+                continue
+            seen_sha.add(sha)
+        p = hashes[fid]
+        keys = list(enumerate(repos.lsh.bands_of(p)))
+        leaders = {lead for key in keys for lead in bands.get(key, ())}
+        best = min(((hamming64(p, hashes[lead]), lead) for lead in leaders),
+                   default=None)
+        if best is not None and best[0] <= similar_max:
+            members[best[1]].append((fid, best[0]))
+            continue
+        members[fid] = [(fid, 0)]
+        for key in keys:
+            bands.setdefault(key, []).append(fid)
+
+    clusters = []
+    for leader, items in members.items():
+        if len(items) < 2:
+            continue
+        if len(items) > bucket_limit:          # suspiciously large: review
+            category = DuplicateCategory.E_MANUAL
+        elif max(h for _f, h in items) <= identical_max:
+            category = DuplicateCategory.B_IDENTICAL
+        else:
+            category = DuplicateCategory.C_SIMILAR
+        clusters.append((category, f"{hashes[leader]:016x}",
+                         [f for f, _h in items]))
+    return clusters, set(hashes)
