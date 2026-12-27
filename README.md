@@ -1,7 +1,7 @@
 # Media Duplicate Manager
 
 Dubletten- und Ähnlichkeits-Manager für Bilder (JPG/JPEG/PNG) und Videos
-(MP4/MTS) — bis zu 4 Quellen mit Laufwerksbuchstaben-Wechsel-Identifikation,
+(MP4/MTS) — bis zu 20 Quellen mit Laufwerksbuchstaben-Wechsel-Identifikation,
 4 Erkennungsstufen (SHA-256 exakt, perzeptuell identisch, ähnlich via LSH,
 Video-Fingerprint), Kategorien A–E, Original-Scoring, 2–4-Panel-Sync-Viewer
 und Browser-Dashboard. PySide6/Qt6 + SQLite (WAL).

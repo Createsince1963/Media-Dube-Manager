@@ -8,6 +8,7 @@ mdm-docs), Datumsangaben DD.MM.YYYY.
 ## [Unveröffentlicht]
 
 ### Hinzugefügt
+- Quellen: Ordner per Drag & Drop hinzufügen; bis zu 20 Quellen statt 4
 - Einsortieren und Rückgängig: zweiter Fortschrittsbalken für die aktuelle Datei (Art, Name, Größe, Schritt)
 
 ---

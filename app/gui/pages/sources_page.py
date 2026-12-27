@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Quellen-Seite: CRUD bis 4 Quellen, Volume-Identität, Neu-Anbinden."""
+"""Quellen-Seite: CRUD bis 20 Quellen, Ordner per Drag & Drop, Volume-Identität, Neu-Anbinden."""
 from __future__ import annotations
 
 import sqlite3
 
 import os
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import (
     QFileDialog, QHBoxLayout, QMessageBox, QPushButton, QSpinBox,
     QVBoxLayout, QWidget,
@@ -16,12 +16,22 @@ from app.database.connection import backup_database
 from app.gui.pages.history_page import scan_running
 from app.core.volumes import volume_info
 from app.gui.app_context import AppContext
+from app.gui.widgets.drop_zone import DropZone
 from app.gui.widgets.paged_table import PagedTable
 from app.core.i18n import tr
 from app.gui.widgets.tag_sources import offer_tag
 from app.organize import tag_folder
 
-MAX_SOURCES = 4
+MAX_SOURCES = 20
+
+
+def _path_key(path: str) -> str:
+    return os.path.normcase(os.path.normpath(path))
+
+
+def _dropped_folders(event) -> list[str]:
+    return [url.toLocalFile() for url in event.mimeData().urls()
+            if url.isLocalFile() and os.path.isdir(url.toLocalFile())]
 
 
 class SourcesPage(QWidget):
@@ -42,8 +52,10 @@ class SourcesPage(QWidget):
              ("Prio", lambda r: str(r[5]), 50),
              (tr("Aktiv"), lambda r: tr("ja") if r[6] else tr("nein"), 60),
              (tr("Erfasst"), lambda r: tr("✓ {} Dateien").format(r[7]) if r[7] else "–", 130)],
-            page_size=10)
+            page_size=MAX_SOURCES)
         lay.addWidget(self.table)
+        self.drop_zone = DropZone(self.table.view)
+        self.setAcceptDrops(True)
 
         btns = QHBoxLayout()
         self.btn_add = QPushButton(tr("Quelle hinzufügen"))
@@ -84,6 +96,25 @@ class SourcesPage(QWidget):
 
     def refresh(self) -> None:
         self.table.reload()
+        self.drop_zone.place()
+
+    # ------------------------------------------------------------------ Drag & drop
+    def dragEnterEvent(self, event) -> None:
+        if _dropped_folders(event):
+            event.acceptProposedAction()
+            self.drop_zone.highlight(True)
+
+    def dragLeaveEvent(self, event) -> None:
+        self.drop_zone.highlight(False)
+
+    def dropEvent(self, event) -> None:
+        folders = _dropped_folders(event)
+        self.drop_zone.highlight(False)
+        if not folders:
+            return
+        event.acceptProposedAction()
+        # Return to the file manager first; the message box would block it.
+        QTimer.singleShot(0, lambda: self._add_folders(folders))
 
     def _toggle_tag(self) -> None:
         sid = self._selected()
@@ -115,16 +146,41 @@ class SourcesPage(QWidget):
                                 tr('Maximal {} Quellen (aktuell {}).').format(MAX_SOURCES, n))
             return
         folder = QFileDialog.getExistingDirectory(self, tr("Quellverzeichnis wählen"))
-        if not folder:
-            return
+        if folder:
+            self._add_folders([folder])
+
+    def _add_folders(self, folders: list[str]) -> None:
+        sources = self.ctx.repos.sources.list_all()
+        known = {_path_key(s.root_path) for s in sources}
+        count = len(sources)
+        duplicates, over_limit = [], []
+        for folder in folders:
+            if _path_key(folder) in known:
+                duplicates.append(folder)
+            elif count >= MAX_SOURCES:
+                over_limit.append(folder)
+            else:
+                self._add_folder(folder, priority=count + 1)
+                known.add(_path_key(folder))
+                count += 1
+        self.refresh()
+        notes = []
+        if duplicates:
+            notes.append(tr("Bereits als Quelle vorhanden:") + "\n"
+                         + "\n".join(duplicates))
+        if over_limit:
+            notes.append(tr('Maximal {} Quellen, nicht hinzugefügt:').format(MAX_SOURCES)
+                         + "\n" + "\n".join(over_limit))
+        if notes:
+            QMessageBox.warning(self, tr("Quellen"), "\n\n".join(notes))
+
+    def _add_folder(self, folder: str, priority: int) -> None:
         vi = volume_info(folder)
-        serial = vi.serial if vi else 0
-        vlabel = vi.label if vi else ""
         src = self.ctx.repos.sources.add(
             label=os.path.basename(os.path.normpath(folder)) or folder, root_path=folder,
-            volume_serial=serial, volume_label=vlabel, priority=n + 1)
+            volume_serial=vi.serial if vi else 0,
+            volume_label=vi.label if vi else "", priority=priority)
         self.ctx.repos.sources.set_active(src, True)
-        self.refresh()
 
     def _remove(self) -> None:
         sid = self._selected()

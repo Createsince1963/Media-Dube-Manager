@@ -454,6 +454,12 @@ EN = {
         'Reset scan results …',
     'Maximal {} Quellen (aktuell {}).':
         'At most {} sources (currently {}).',
+    'Ordner hierher ziehen':
+        'Drag folders here',
+    'Bereits als Quelle vorhanden:':
+        'Already a source:',
+    'Maximal {} Quellen, nicht hinzugefügt:':
+        'At most {} sources, not added:',
     'Quellverzeichnis wählen':
         'Choose source folder',
     'Quelle #{} entfernen?\n{:,} zugehörige Medien werden aus der DB entfernt (FK CASCADE).':
