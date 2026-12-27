@@ -102,3 +102,14 @@ def test_keep_source_structure(tmp_path):
                           source_labels={1: "NAS", 2: "USB"})
     assert sorted(os.path.relpath(o.target, target).split(os.sep)[0]
                   for o in ops) == ["NAS", "USB"]
+
+
+def test_copy_reports_file_progress(tmp_path):
+    source = tmp_path / "clip.mp4"
+    source.write_bytes(b"x" * (mover.CHUNK + 10))
+    seen = []
+    mover._transfer(str(source), str(tmp_path / "out" / "clip.mp4"), mover.COPY,
+                    lambda _path, phase, done, total: seen.append((phase, done, total)))
+    size = 3 * (mover.CHUNK + 10)
+    assert seen[-1] == ("verify_source", size, size)
+    assert (tmp_path / "out" / "clip.mp4").read_bytes() == source.read_bytes()

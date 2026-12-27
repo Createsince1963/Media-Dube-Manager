@@ -100,6 +100,20 @@ EN = {
         '\n\nScans: {}\nSource folders: {}\nTarget folder: {}\n\nExamples:\n{}\n\nNothing is overwritten. Continue?',
     'Dateien werden einsortiert …':
         'Sorting files …',
+    'Stoppt nach dieser Datei …':
+        'Stopping after this file …',
+    'Datei {} von {}':
+        'File {} of {}',
+    'Videodatei':
+        'Video',
+    'Bild':
+        'Image',
+    'Kopieren':
+        'Copying',
+    'Kopie prüfen':
+        'Checking copy',
+    'Original prüfen':
+        'Checking original',
     '{} Dateien {}.':
         '{} files {}.',
     'Rückgängig':

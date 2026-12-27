@@ -25,15 +25,30 @@ def journal_dir(paths) -> str:
     return os.path.join(paths.data_dir, "move_journal")
 
 
-def _digest(path: str) -> str:
+CHUNK = 4 * 1024 * 1024
+
+
+def _digest(path: str, on_bytes=None) -> str:
     value = hashlib.sha256()
     with open(path, "rb") as handle:
-        while chunk := handle.read(4 * 1024 * 1024):
+        while chunk := handle.read(CHUNK):
             value.update(chunk)
+            if on_bytes:
+                on_bytes(len(chunk))
     return value.hexdigest()
 
 
-def _transfer(source: str, target: str, mode: str) -> None:
+def _copy(source: str, target: str, on_bytes) -> None:
+    """Like shutil.copy2, but reports every copied block."""
+    with open(source, "rb") as reader, open(target, "wb") as writer:
+        while chunk := reader.read(CHUNK):
+            writer.write(chunk)
+            on_bytes(len(chunk))
+    shutil.copystat(source, target)
+
+
+def _transfer(source: str, target: str, mode: str, on_file=None) -> None:
+    """on_file(source, phase, done, total) reports the progress of one file."""
     if os.path.lexists(target):
         raise FileExistsError(tr('Ziel existiert bereits: {}').format(target))
     os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -45,9 +60,20 @@ def _transfer(source: str, target: str, mode: str) -> None:
             if not os.path.isfile(source) or os.path.lexists(target):
                 raise
     part = target + ".part"
+    size = os.path.getsize(source)
+    done = 0
+
+    def report(phase: str):
+        def step(count: int) -> None:
+            nonlocal done
+            done += count
+            if on_file:
+                on_file(source, phase, done, 3 * size)  # copy + two checks
+        return step
+
     try:
-        shutil.copy2(source, part)
-        if _digest(part) != _digest(source):
+        _copy(source, part, report("copy"))
+        if _digest(part, report("verify_copy")) != _digest(source, report("verify_source")):
             raise OSError(tr('Kopie weicht vom Original ab: {}').format(source))
         os.rename(part, target)
     finally:
@@ -102,7 +128,8 @@ def _refresh_counts(repos) -> None:
 
 
 def execute(repos, paths, operations: list[Operation], target_root: str,
-            mode: str = MOVE, on_progress=None) -> tuple[int, list[str], str]:
+            mode: str = MOVE, on_progress=None,
+            on_file=None) -> tuple[int, list[str], str]:
     """Returns (done, error messages, journal path)."""
     os.makedirs(journal_dir(paths), exist_ok=True)
     journal = os.path.join(journal_dir(paths),
@@ -121,7 +148,9 @@ def execute(repos, paths, operations: list[Operation], target_root: str,
             handle.flush()
             os.fsync(handle.fileno())
             try:
-                _transfer(op.source, op.target, mode)
+                if on_file:
+                    on_file(op.source, "start", 0, 3 * op.size)
+                _transfer(op.source, op.target, mode, on_file)
                 if mode == MOVE and media:
                     source = _source_for(repos, os.path.abspath(target_root),
                                          op.target)
@@ -181,7 +210,7 @@ def close_run(journal: str) -> None:
 
 
 def undo(repos, paths, journal: str,
-         on_progress=None) -> tuple[int, list[str]]:
+         on_progress=None, on_file=None) -> tuple[int, list[str]]:
     """Reverse one run. A copy is removed only if it still equals its original."""
     with open(journal, encoding="utf-8") as handle:
         entries = [json.loads(line) for line in handle if line.strip()]
@@ -200,7 +229,9 @@ def undo(repos, paths, journal: str,
                     continue
                 os.remove(new)
             else:
-                _transfer(new, old, MOVE)
+                if on_file:
+                    on_file(new, "start", 0, 3 * os.path.getsize(new))
+                _transfer(new, old, MOVE, on_file)
                 row = repos.sources.get(entry["source_id"])
                 if entry["mode"] == REMOVE:
                     _set_status(repos, entry["file_id"], "present")

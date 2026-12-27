@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 
 from app.core import dates
 from app.gui.app_context import AppContext
+from app.gui.widgets.transfer_progress import TransferProgress
 from app.organize import mover, naming, planner, scans
 from app.core.i18n import tr
 
@@ -284,9 +285,11 @@ class OrganizeDialog(QDialog):
         settings.set("organize_target", target)
         settings.set("organize_folder", self.cmb_folder.currentText())
         settings.set("organize_name", self.cmb_name.currentText())
-        box, step = self._progress(tr("Dateien werden einsortiert …"))
+        box = TransferProgress(tr("Dateien werden einsortiert …"), self)
+        box.show()
         done, errors, _journal = mover.execute(
-            self.ctx.repos, self.ctx.paths, self.operations, target, mode, step)
+            self.ctx.repos, self.ctx.paths, self.operations, target, mode,
+            box.step, box.file_step)
         box.close()
         self._invalidate()
         self._update_undo()
@@ -301,8 +304,10 @@ class OrganizeDialog(QDialog):
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if answer != QMessageBox.Yes:
             return
-        box, step = self._progress(tr("Wird zurückgenommen …"))
-        done, errors = mover.undo(self.ctx.repos, self.ctx.paths, journal, step)
+        box = TransferProgress(tr("Wird zurückgenommen …"), self)
+        box.show()
+        done, errors = mover.undo(self.ctx.repos, self.ctx.paths, journal,
+                                  box.step, box.file_step)
         box.close()
         self._invalidate()
         self._update_undo()

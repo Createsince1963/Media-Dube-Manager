@@ -5,6 +5,13 @@ mdm-docs), Datumsangaben DD.MM.YYYY.
 
 ---
 
+## [Unveröffentlicht]
+
+### Hinzugefügt
+- Einsortieren und Rückgängig: zweiter Fortschrittsbalken für die aktuelle Datei (Art, Name, Größe, Schritt)
+
+---
+
 ## [0.3.0] — 27.12.2026
 
 ### Hinzugefügt
