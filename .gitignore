@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Tests
+tests/pytest_env/
+.pytest_cache/
+perf/
+perf_db/
+
+# Daten (zur Laufzeit, nicht im Repo)
+data/
+cache/
+logs/
+config/
+
+# DB + Backups
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Claude/Agent
+.claude/
