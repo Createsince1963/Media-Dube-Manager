@@ -10,35 +10,55 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QComboBox, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
-    QCheckBox, QPushButton, QSplitter, QVBoxLayout, QWidget,
+    QCheckBox, QPushButton, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
+from app.core import resolution
+from app.core.models import MediaFile, MediaKind
 from app.gui.app_context import AppContext
+from app.gui.widgets.dup_grid import DuplicateGrid
+from app.gui.widgets.mark_buttons import MarkButtons
+from app.core.i18n import tr
+from PySide6.QtGui import QImageReader
+
+# Longest side loaded into a panel: enough to judge sharpness, bounded memory.
+VIEW_MAX_PX = 4000
+
+
+def _show_size(panel: QWidget, path: str) -> None:
+    size = QImageReader(path).size() if path else None
+    panel._info.setText(f"{size.width()} × {size.height()} px"
+                        f"{resolution.oversize_note(size.width(), size.height())}"
+                        if size and size.isValid() else "")
 
 
 def _make_image_panel(ctx: AppContext, idx: int) -> QWidget:
     """ImageView-Panel; Fallback QLabel bei fehlendem Viewer-Modul."""
     try:
         from app.viewer.image_view import ImageView
-        from app.viewer.thumbs import make_thumbnail
         panel = QWidget()
         lay = QVBoxLayout(panel)
         lay.setContentsMargins(4, 4, 4, 4)
         view = ImageView()
         lay.addWidget(view, 1)
-        btn = QPushButton("Bild wählen …")
+        info = QLabel()
+        info.setObjectName("Dim")
+        lay.addWidget(info)
+        panel._info = info
+        btn = QPushButton(tr("Bild wählen …"))
         lay.addWidget(btn)
 
         state = {"view": view, "path": ""}
 
         def choose(_checked=False) -> None:
             path, _ = QFileDialog.getOpenFileName(
-                panel, "Bild wählen", "",
-                "Bilder (*.jpg *.jpeg *.png);;Alle (*)")
+                panel, tr("Bild wählen"), "",
+                tr("Bilder (*.jpg *.jpeg *.png);;Alle (*)"))
             if path:
                 state["path"] = path
-                thumb = make_thumbnail_from_path(ctx, path)
-                view.set_image(thumb or path)
+                panel._marks.set_file(0)
+                view.set_image(path, VIEW_MAX_PX)
+                _show_size(panel, path)
 
         btn.clicked.connect(choose)
         panel._choose = choose          # Typ: ignore
@@ -48,16 +68,16 @@ def _make_image_panel(ctx: AppContext, idx: int) -> QWidget:
         panel = QWidget()
         lay = QVBoxLayout(panel)
         lay.setContentsMargins(4, 4, 4, 4)
-        lbl = QLabel(f"Panel {idx + 1}\n(Viewer-Modul fehlt)")
+        lbl = QLabel(tr('Panel {}\n(Viewer-Modul fehlt)').format(idx + 1))
         lbl.setAlignment(Qt.AlignCenter)
         lay.addWidget(lbl, 1)
-        btn = QPushButton("Bild wählen …")
+        btn = QPushButton(tr("Bild wählen …"))
         lay.addWidget(btn)
         state = {"view": None, "path": "", "label": lbl}
 
         def choose_fallback(_checked=False) -> None:
             path, _ = QFileDialog.getOpenFileName(
-                panel, "Bild wählen", "", "Bilder (*.jpg *.jpeg *.png);;Alle (*)")
+                panel, tr("Bild wählen"), "", tr("Bilder (*.jpg *.jpeg *.png);;Alle (*)"))
             if path:
                 state["path"] = path
                 lbl.setText(path)
@@ -68,27 +88,21 @@ def _make_image_panel(ctx: AppContext, idx: int) -> QWidget:
         return panel
 
 
-def make_thumbnail_from_path(ctx: AppContext, path: str) -> str:
-    """Thumbnail für einen beliebigen Pfad (Viewer, noch nicht in DB)."""
-    try:
-        from app.viewer.thumbs import make_thumbnail
-        from app.core.models import MediaFile, MediaKind
-        import hashlib
-        key = hashlib.sha256(path.encode("utf-8")).hexdigest()[:32]
-        mf = MediaFile(id=None, source_id=0, rel_path=path, full_path=path,
-                       kind=MediaKind.IMAGE)
-        return make_thumbnail(mf, ctx.paths, ctx.config) or ""
-    except Exception:  # noqa: BLE001
-        return ""
-
-
 class ViewerPage(QWidget):
     def __init__(self, ctx: AppContext, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.ctx = ctx
         self.panels: list[QWidget] = []
         self.sync = None
-        lay = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        self.tabs = QTabWidget()
+        outer.addWidget(self.tabs)
+        self.dup_grid = DuplicateGrid(ctx)
+        self.dup_grid.open_requested.connect(self.open_file)
+        self.tabs.addTab(self.dup_grid, tr("Raster: alle Dubletten"))
+        compare = QWidget()
+        self.tabs.addTab(compare, tr("Vergleich"))
+        lay = QVBoxLayout(compare)
 
         top = QHBoxLayout()
         top.addWidget(QLabel("Panels:"))
@@ -97,7 +111,7 @@ class ViewerPage(QWidget):
             self.cmb_count.addItem(str(n), n)
         self.cmb_count.setCurrentIndex(0)
         top.addWidget(self.cmb_count)
-        self.chk_sync = QCheckBox("Zoom synchronisieren")
+        self.chk_sync = QCheckBox(tr("Zoom synchronisieren"))
         self.chk_sync.setChecked(True)
         top.addWidget(self.chk_sync)
         top.addStretch(1)
@@ -109,9 +123,9 @@ class ViewerPage(QWidget):
         lay.addWidget(self.grid_host, 1)
 
         # Video-Panel (optional unten)
-        vid_box = QGroupBox("Video (Fallback-Player bei MTS)")
+        vid_box = QGroupBox(tr("Video (Fallback-Player bei MTS)"))
         vl = QHBoxLayout(vid_box)
-        self.btn_video = QPushButton("Video wählen …")
+        self.btn_video = QPushButton(tr("Video wählen …"))
         vl.addWidget(self.btn_video)
         self.video_host = QWidget()
         self.video_layout = QHBoxLayout(self.video_host)
@@ -124,6 +138,9 @@ class ViewerPage(QWidget):
         self.btn_video.clicked.connect(self._choose_video)
         self._rebuild()
 
+    def refresh(self) -> None:
+        self.dup_grid.refresh()
+
     # ------------------------------------------------------------------ Panels
     def _rebuild(self) -> None:
         n = self.cmb_count.currentData()
@@ -134,6 +151,8 @@ class ViewerPage(QWidget):
         self.panels = []
         for i in range(n):
             panel = _make_image_panel(self.ctx, i)
+            panel._marks = MarkButtons(self.ctx)
+            panel.layout().addWidget(panel._marks)
             self.panels.append(panel)
             self.grid.addWidget(panel, i // 2, i % 2)
         self._apply_sync()
@@ -164,26 +183,46 @@ class ViewerPage(QWidget):
             self.sync = None
 
     def open_file(self, file_id: int) -> None:
-        """Aus Dubletten-Seite: Medium in Panel 1 laden."""
+        """From the duplicates page: show the file next to its group members."""
         mf = self.ctx.repos.media.get(file_id)
         if not mf or not self.panels:
             return
-        choose = getattr(self.panels[0], "_choose", None)
-        state = getattr(self.panels[0], "_state", None)
-        if state is not None:
-            state["path"] = mf.full_path
-            if state.get("view") is not None:
-                from app.viewer.thumbs import make_thumbnail
-                thumb = make_thumbnail(mf, self.ctx.paths, self.ctx.config)
-                state["view"].set_image(thumb or mf.full_path)
-            elif state.get("label") is not None:
-                state["label"].setText(mf.full_path)
+        self.tabs.setCurrentIndex(1)
+        if mf.kind == MediaKind.VIDEO:
+            self._play_video(mf.full_path)
+            return
+        files = [mf]
+        for gid in self.ctx.repos.groups.group_ids_for_file(file_id):
+            for other in self.ctx.repos.groups.members(gid, self.ctx.scan_filter()):
+                if other.id not in [f.id for f in files]:
+                    files.append(other)
+        wanted = min(max(len(files), 2), 4)
+        if wanted > self.cmb_count.currentData():
+            self.cmb_count.setCurrentIndex(self.cmb_count.findData(wanted))
+        for i, panel in enumerate(self.panels):
+            self._show_in_panel(panel, files[i] if i < len(files) else None)
+
+    def _show_in_panel(self, panel: QWidget, mf: MediaFile | None) -> None:
+        state = getattr(panel, "_state", None)
+        if state is None:
+            return
+        state["path"] = mf.full_path if mf else ""
+        panel._marks.set_file(mf.id if mf else 0)
+        if state.get("view") is not None:
+            state["view"].set_image(state["path"], VIEW_MAX_PX)
+            state["view"].setToolTip(state["path"])
+        if hasattr(panel, "_info"):
+            _show_size(panel, state["path"])
+        if state.get("label") is not None:
+            state["label"].setText(state["path"])
 
     def _choose_video(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "Video wählen", "", "Videos (*.mp4 *.mts);;Alle (*)")
-        if not path:
-            return
+            self, tr("Video wählen"), "", tr("Videos (*.mp4 *.mts);;Alle (*)"))
+        if path:
+            self._play_video(path)
+
+    def _play_video(self, path: str) -> None:
         while self.video_layout.count():
             item = self.video_layout.takeAt(0)
             if item.widget():
@@ -195,4 +234,4 @@ class ViewerPage(QWidget):
             self.video_layout.addWidget(player)
         except ImportError:
             self.video_layout.addWidget(
-                QLabel(f"(Video-Modul fehlt) {path}"))
+                QLabel(tr('(Video-Modul fehlt) {}').format(path)))

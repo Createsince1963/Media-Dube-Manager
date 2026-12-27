@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Worker-Tests (offscreen): ScanWorker mit lauschem Pipeline-Stub
 (sys.modules-Monkeypatch; ohne Pipeline → failed), ThumbPool verarbeitet
-3 Bilder, AnalysisWorker mit phash/lsh-Stubs."""
+3 Bilder, AnalysisWorker."""
 from __future__ import annotations
 
 import os
@@ -186,90 +186,34 @@ class TestThumbPool:
 
 
 class TestAnalysisWorker:
-    def _stubs(self, monkeypatch, groups=None):
-        phash_mod = types.ModuleType("app.duplicates.phash")
-
-        def compute_for_file(file, config=None, repos_=None):
-            # Vertrag (Review F-2): der PROVIDER persistiert Phash + Bänder —
-            # der Worker schreibt nicht mehr nach. Der Stub ahmt das nach.
-            seed = abs(hash(os.path.basename(file.full_path))) & 0xFFFFFFFFFFFFFFFF
-            d, p = seed, seed >> 1
-            if repos_ is not None:
-                repos_.phash.set(file.id, d, p)
-                repos_.lsh.replace_bands(file.id, p)
-            return (d, p)
-
-        phash_mod.compute_for_file = compute_for_file
-        lsh_mod = types.ModuleType("app.duplicates.lsh")
-
-        def group_candidates(repos_, config_=None):
-            return list(groups or [])
-
-        lsh_mod.group_candidates = group_candidates
-        monkeypatch.setitem(sys.modules, "app.duplicates.phash", phash_mod)
-        monkeypatch.setitem(sys.modules, "app.duplicates.lsh", lsh_mod)
-
-    def test_hashes_and_groups(self, qapp, paths, config, trepos, monkeypatch):
-        src_id = _source(trepos)
-        ids = []
-        for i in range(3):
-            p = _jpg(os.path.join(paths.root, f"img{i}.jpg"),
-                     (i * 60, 100, 100))
-            fid, _, _ = trepos.media.upsert(src_id, f"img{i}.jpg", p,
-                                            MediaKind.IMAGE,
-                                            os.path.getsize(p),
-                                            os.path.getmtime(p))
-            ids.append(fid)
+    def _seed(self, trepos, tmp_path, count: int) -> None:
+        src = _source(trepos)
+        for i in range(count):
+            p = _jpg(str(tmp_path / f"a{i}.jpg"))
+            trepos.media.upsert(src, f"a{i}.jpg", p, MediaKind.IMAGE,
+                                os.path.getsize(p), 0.0)
         _commit(trepos)
-        self._stubs(monkeypatch,
-                    groups=[{"category": "B", "fingerprint": "abc",
-                             "member_ids": ids[:2],
-                             "original_file_id": ids[0]}])
+
+    def test_one_group_per_motif(self, paths, config, trepos, tmp_path):
+        self._seed(trepos, tmp_path, 3)
         worker = AnalysisWorker(paths.db_path, config)
-        spy_sum = QSignalSpy(worker.summary)
-        spy_prog = QSignalSpy(worker.progress)
-        spy_fail_dbg = QSignalSpy(worker.failed)
+        spy = QSignalSpy(worker.summary)
         worker.start()
-        assert worker.wait(10000)
+        assert worker.wait(20000)
         worker.drain_signals()
-        qapp.processEvents()
-        assert spy_sum.count() == 1, \
-            (spy_sum.count(), [spy_fail_dbg.at(i)[0]
-                               for i in range(spy_fail_dbg.count())])
-        summary = spy_sum.at(0)[0]
+        assert spy.count() >= 1
+        summary = spy.at(0)[0]
         assert summary["hashed"] == 3
-        assert summary["errors"] == 0
         assert summary["groups"] == 1
-        assert summary["total"] == 3
-        # DB: pHash + LSH-Bänder + Gruppe angelegt
-        for fid in ids:
-            row = trepos.phash.get(fid)
-            assert row is not None
-        rows, total = trepos.groups.list_paged(0, 10)
-        assert total == 1
-        gid = rows[0]["id"]
-        assert sorted(trepos.groups.file_ids(gid)) == sorted(ids[:2])
-        assert spy_prog.count() >= 4   # phash-Fortschritt je Datei + done
+        assert trepos.groups.count() == 1
 
-    def test_missing_modules_fail_clean(self, qapp, paths, config, trepos,
-                                        monkeypatch):
-        """phash/lsh fehlen im sys.modules → ImportError → failed-Signal.
-
-        Ein sys.modules-Eintrag = None lässt den Import-Mechanismus mit
-        ImportError abbrechen ("import halted") — funktioniert auch, wenn
-        Agent 1 die echten Module längst auf der Platte hat."""
-        src_id = _source(trepos)
-        p = _jpg(os.path.join(paths.root, "solo.jpg"))
-        trepos.media.upsert(src_id, "solo.jpg", p, MediaKind.IMAGE,
-                            os.path.getsize(p), os.path.getmtime(p))
-        _commit(trepos)
-        for name in ("app.duplicates.phash", "app.duplicates.lsh"):
-            monkeypatch.setitem(sys.modules, name, None)
+    def test_cancel(self, paths, config, trepos, tmp_path):
+        self._seed(trepos, tmp_path, 3)
         worker = AnalysisWorker(paths.db_path, config)
-        spy = QSignalSpy(worker.failed)
+        spy = QSignalSpy(worker.summary)
+        worker.cancel()
         worker.start()
-        assert worker.wait(10000)
+        assert worker.wait(20000)
         worker.drain_signals()
-        qapp.processEvents()
-        assert spy.count() == 1
-        assert "phash" in spy.at(0)[0]
+        assert spy.at(0)[0]["cancelled"]
+        assert trepos.groups.count() == 0

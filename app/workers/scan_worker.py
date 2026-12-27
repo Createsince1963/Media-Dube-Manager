@@ -19,6 +19,7 @@ Signale:
 from __future__ import annotations
 
 import threading
+import time
 
 from PySide6.QtCore import QThread, Signal
 
@@ -31,14 +32,17 @@ class ScanWorker(QThread):
     progress = Signal(int, str, int, int, int)   # job, phase, found, hashed, err
     summary = Signal(dict)
     failed = Signal(str)
+    step = Signal(str, int, int)                 # live: phase, done, total
 
     def __init__(self, db_path: str, config: AppConfig, job_id: int,
-                 parent=None) -> None:
+                 parent=None, options=None) -> None:
         super().__init__(parent)
+        self._options = options
         self._db_path = db_path
         self._config = config
         self._job_id = int(job_id)
         self._cancel = threading.Event()
+        self._last_tick = ("", 0.0)
         # Signale aus dem Worker-Thread: ohne Event-Loop verwirft Qt
         # Queued-Emissions. Ein Direct-Connect-Slot sammelt sie, drain_signals()
         # (Main-Thread, nach wait()) emittiert sie erneut — dann sieht auch
@@ -84,6 +88,14 @@ class ScanWorker(QThread):
         for name, args in items:
             getattr(self, name).emit(*args)
 
+    def _on_tick(self, phase: str, done: int, total: int) -> None:
+        """Throttled live progress from inside the pipeline."""
+        now = time.monotonic()
+        last_phase, last_time = self._last_tick
+        if phase != last_phase or done == total or now - last_time >= 0.1:
+            self._last_tick = (phase, now)
+            self.step.emit(phase, done, total)
+
     # ------------------------------------------------------------ Lauf
     def run(self) -> None:
         busy = int(self._config.get("db_busy_timeout_ms", 5000))
@@ -91,6 +103,7 @@ class ScanWorker(QThread):
         try:
             repos = Repositories(con)
             repos.jobs.cancel_event = self._cancel
+            repos.jobs.on_tick = self._on_tick
             # Vorab gesammelte cancel()-Aufrufe anwenden (eigene Verbindung
             # wäre ein zweiter WAL-Writer → Lock). Danach Flag-Reset für
             # eventuelle weitere Läufe.
@@ -113,7 +126,10 @@ class ScanWorker(QThread):
                 return
 
             try:
-                result = run_pipeline(repos, self._config, self._job_id)
+                extra = {} if self._options is None \
+                    else {"options": self._options}
+                result = run_pipeline(repos, self._config, self._job_id,
+                                      **extra)
             except Exception as exc:            # noqa: BLE001 — Worker-Contract
                 self.failed.emit(f"{type(exc).__name__}: {exc}")
                 return

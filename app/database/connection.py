@@ -93,3 +93,18 @@ def backup_db(con: sqlite3.Connection, target_path: str) -> str:
         con.commit()
     con.execute("VACUUM INTO ?", (target_path,))
     return target_path
+
+def backup_database(con, folder: str) -> str:
+    """Consistent copy of the open database. Returns the new file."""
+    import os
+    import sqlite3
+    from datetime import datetime
+    os.makedirs(folder, exist_ok=True)
+    target = os.path.join(
+        folder, datetime.now().strftime("app_%Y%m%d_%H%M%S_%f.db"))
+    copy = sqlite3.connect(target)
+    try:
+        con.backup(copy)
+    finally:
+        copy.close()
+    return target

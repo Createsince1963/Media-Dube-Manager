@@ -10,10 +10,12 @@ from __future__ import annotations
 from typing import Callable
 
 from PySide6.QtCore import QModelIndex, QAbstractTableModel, Qt, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QHBoxLayout, QHeaderView, QLabel,
     QPushButton, QSizePolicy, QTableView, QVBoxLayout, QWidget,
 )
+from app.core.i18n import tr
 
 Column = tuple[str, Callable, int]  # (Titel, Render, Breite)
 
@@ -28,6 +30,9 @@ class PagedModel(QAbstractTableModel):
         self.page = 0
         self.total = 0
         self.rows: list = []
+        # None = no check boxes; else the ticked keys (row[0]), across pages
+        self.checked: set | None = None
+        self.row_color = None     # optional: row -> (background, text) or None
         self.reload()
 
     # ------------------------------------------------------------------ Model
@@ -41,6 +46,14 @@ class PagedModel(QAbstractTableModel):
         if not index.isValid():
             return None
         row = self.rows[index.row()]
+        if role in (Qt.BackgroundRole, Qt.ForegroundRole) and self.row_color:
+            colors = self.row_color(row)
+            if colors:
+                return QColor(colors[0 if role == Qt.BackgroundRole else 1])
+            return None
+        if (role == Qt.CheckStateRole and self.checked is not None
+                and index.column() == 0):
+            return Qt.Checked if row[0] in self.checked else Qt.Unchecked
         if role in (Qt.DisplayRole, Qt.ToolTipRole):
             try:
                 return self._columns[index.column()][1](row)
@@ -49,6 +62,33 @@ class PagedModel(QAbstractTableModel):
         if role == Qt.UserRole:
             return row
         return None
+
+    def flags(self, index: QModelIndex):
+        flags = super().flags(index)
+        if self.checked is not None and index.column() == 0:
+            flags |= Qt.ItemIsUserCheckable
+        return flags
+
+    def setData(self, index: QModelIndex, value, role=Qt.EditRole) -> bool:
+        if (role != Qt.CheckStateRole or self.checked is None
+                or not index.isValid()):
+            return False
+        key = self.rows[index.row()][0]
+        if Qt.CheckState(value) == Qt.Checked:
+            self.checked.add(key)
+        else:
+            self.checked.discard(key)
+        self.dataChanged.emit(index, index, [role])
+        self.checkedChanged.emit()
+        return True
+
+    def set_checked(self, keys: set) -> None:
+        self.checked = set(keys)
+        if self.rows:
+            self.dataChanged.emit(self.index(0, 0),
+                                  self.index(len(self.rows) - 1, 0),
+                                  [Qt.CheckStateRole])
+        self.checkedChanged.emit()
 
     def headerData(self, section: int, orientation, role=int):
         if orientation == Qt.Horizontal and role == Qt.DisplayRole:
@@ -79,6 +119,7 @@ class PagedModel(QAbstractTableModel):
         return max(1, (self.total + self.page_size - 1) // self.page_size)
 
     pageChanged = Signal(int, int, int)  # Seite, Seiten, Gesamt
+    checkedChanged = Signal()
 
 
 class PagedTable(QWidget):
@@ -109,11 +150,11 @@ class PagedTable(QWidget):
 
         # Nav-Leiste
         self.btn_first = QPushButton("«")
-        self.btn_prev = QPushButton("‹ Zurück")
-        self.btn_next = QPushButton("Weiter ›")
+        self.btn_prev = QPushButton(tr("‹ Zurück"))
+        self.btn_next = QPushButton(tr("Weiter ›"))
         self.btn_last = QPushButton("»")
         for b in (self.btn_first, self.btn_prev, self.btn_next, self.btn_last):
-            b.setFixedWidth(90 if b is not self.btn_first and b is not self.btn_last else 44)
+            b.setMinimumWidth(110 if b is not self.btn_first and b is not self.btn_last else 44)
         self.lbl_page = QLabel()
         self.lbl_total = QLabel()
         self.lbl_total.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
@@ -149,8 +190,8 @@ class PagedTable(QWidget):
         self.model.reload()
 
     def _update_nav(self, page: int, pages: int, total: int) -> None:
-        self.lbl_page.setText(f"Seite {page + 1} / {pages}")
-        self.lbl_total.setText(f"{total:,} Zeilen".replace(",", "."))
+        self.lbl_page.setText(tr('Seite {} / {}').format(page + 1, pages))
+        self.lbl_total.setText(tr('{:,} Zeilen').format(total).replace(",", "."))
         self.btn_prev.setEnabled(page > 0)
         self.btn_first.setEnabled(page > 0)
         self.btn_next.setEnabled(page < pages - 1)

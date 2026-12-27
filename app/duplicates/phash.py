@@ -13,11 +13,14 @@ beide als unsigned 64-Bit-Integers. Keine imagehash-Dependency.
 """
 from __future__ import annotations
 
+import logging
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from PIL import Image
 
+from app.core import resolution
 from app.core.config import AppConfig
 from app.core.models import DuplicateCategory, ScanStatus, ScanPhase
 from app.database.repositories import Repositories
@@ -26,6 +29,7 @@ from app.duplicates.groups import sync_groups
 Image.MAX_IMAGE_PIXELS = None     # große Aufnahmen nicht hart blockieren
 
 _CANCEL_EVERY = 32
+log = logging.getLogger("phash")
 
 
 # ------------------------------------------------------------------ Hashes
@@ -90,6 +94,25 @@ def hamming64(a: int, b: int) -> int:
                & 0xFFFFFFFFFFFFFFFF).bit_count()
 
 
+def hash_image(path: str) -> tuple[int, int]:
+    """(dhash, phash) of a file. No database access, safe in worker threads."""
+    with Image.open(path) as img:
+        width, height = img.size          # before draft() shrinks it
+        if width * height > resolution.OVERSIZE_PIXELS:
+            log.warning("Oversized image %d x %d (%.0f MP): %s",
+                        width, height, width * height / 1e6, path)
+        img.draft("RGB", (512, 512))    # JPEG: decode at reduced size
+        img.load()
+        return dhash(img), phash(img)
+
+
+def _try_hash(path: str):
+    try:
+        return hash_image(path)
+    except Exception as exc:            # noqa: BLE001 - reported per file
+        return exc
+
+
 def compute_for_file(file: MediaFile, config: AppConfig,
                      repos: Repositories) -> tuple[int, int] | None:
     """(dhash, phash) berechnen und in PhashRepo + LshRepo persistieren.
@@ -98,10 +121,7 @@ def compute_for_file(file: MediaFile, config: AppConfig,
     None — kein Abbruch.
     """
     try:
-        with Image.open(file.full_path) as img:
-            img.load()
-            d = dhash(img)
-            p = phash(img)
+        d, p = hash_image(file.full_path)
     except (OSError, ValueError) as exc:
         repos.errors.add(file.id, file.full_path, "phash", str(exc),
                          type(exc).__name__.lower())
@@ -132,21 +152,31 @@ def stage_bc(repos: Repositories, config: AppConfig,
     computed = 0
     todo = repos.phash.unhashed_image_ids()
     total = len(todo)
-    for i, fid in enumerate(todo):
-        if job_id is not None and i % _CANCEL_EVERY == 0:
-            job = repos.jobs.get(job_id)
-            if job and job.cancel_requested:
-                repos.jobs.set_status(job_id, ScanStatus.CANCELLED,
-                                      ScanPhase.PHASH)
-                return {"computed": computed, "cancelled": True}
-        mf = repos.media.get(fid)
-        if mf is None:
-            continue
-        out = compute_for_file(mf, config, repos)
-        if out is not None:
-            computed += 1
-            if on_progress is not None:
-                on_progress(computed, total)
+    workers = max(1, int(config.get("workers", 4)))
+    step = workers * 8
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for start in range(0, total, step):
+            if job_id is not None:
+                job = repos.jobs.get(job_id)
+                if job and job.cancel_requested:
+                    repos.jobs.set_status(job_id, ScanStatus.CANCELLED,
+                                          ScanPhase.PHASH)
+                    return {"computed": computed, "cancelled": True}
+            files = [mf for mf in map(repos.media.get, todo[start:start + step])
+                     if mf is not None]
+            results = pool.map(_try_hash, [mf.full_path for mf in files])
+            # the database is only touched in this thread
+            for n, (mf, out) in enumerate(zip(files, results), start + 1):
+                repos.jobs.tick("phash", n, total)
+                if isinstance(out, Exception):
+                    repos.errors.add(mf.id, mf.full_path, "phash", str(out),
+                                     type(out).__name__.lower())
+                    continue
+                repos.phash.set(mf.id, *out)
+                repos.lsh.replace_bands(mf.id, out[1])
+                computed += 1
+                if on_progress is not None:
+                    on_progress(computed, total)
 
     if job_id is not None:
         repos.jobs.set_status(job_id, ScanStatus.RUNNING, ScanPhase.PHASH)
@@ -190,6 +220,7 @@ def _cluster(repos: Repositories, identical_max: int, similar_max: int,
             job = repos.jobs.get(job_id)
             if job and job.cancel_requested:
                 return None, set()
+        repos.jobs.tick("group", i + 1, len(hashes))
         sha = shas.get(fid)
         if sha is not None:
             if sha in seen_sha:

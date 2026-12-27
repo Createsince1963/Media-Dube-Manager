@@ -17,6 +17,7 @@ from app.core.models import (
     ScanStatus, ScanPhase, DuplicateGroup, DuplicateCategory,
     DecisionKind,
 )
+from app.organize.scans import active_clause, scan_clause
 
 
 def _u64_to_i64(v: int) -> int:
@@ -99,8 +100,35 @@ class SourceRepo:
         self.con.commit()
 
     def delete(self, source_id: int) -> None:
+        groups = GroupRepo(self.con)
+        affected = groups.ids_for_source(source_id)
         with self.con:
             self.con.execute("DELETE FROM sources WHERE id=?", (source_id,))
+        groups.prune(affected)
+
+    def reset_results(self, source_id: int | None = None) -> int:
+        """Forget the scan results of one source (None = all). The source
+        itself and the files on disk stay. Returns the number of records."""
+        groups = GroupRepo(self.con)
+        ids = ([source_id] if source_id is not None
+               else [s.id for s in self.list_all()])
+        removed = 0
+        for sid in ids:
+            affected = groups.ids_for_source(sid)
+            with self.con:
+                self.con.execute(
+                    "DELETE FROM scan_errors WHERE file_id IN"
+                    " (SELECT id FROM media_files WHERE source_id=?)", (sid,))
+                removed += self.con.execute(
+                    "DELETE FROM media_files WHERE source_id=?",
+                    (sid,)).rowcount
+            groups.prune(affected)
+            self.update_counts(sid, 0, 0)
+        if source_id is None:
+            with self.con:
+                self.con.execute("DELETE FROM scan_errors")
+                self.con.execute("DELETE FROM duplicate_groups")
+        return removed
 
     def _to_source(self, r: sqlite3.Row) -> Source:
         keys = r.keys()
@@ -242,12 +270,16 @@ class MediaRepo:
         return int(self.con.execute(
             f"SELECT COUNT(*) FROM media_files{where}", args).fetchone()[0])
 
-    def size_totals(self, source_id: int | None = None
+    def size_totals(self, source_id: int | None = None,
+                    job_ids: set | None = None
                     ) -> dict[str, tuple[int, int]]:
         """{kind: (count, bytes)} — optional je Quelle (Review F-8)."""
         cond, args = [], []
         if source_id is not None:
             cond.append("source_id=?"); args.append(source_id)
+        if job_ids is not None:
+            clause, values = scan_clause(job_ids)
+            cond.append(clause); args.extend(values)
         where = (" WHERE " + " AND ".join(cond)) if cond else ""
         out = {}
         for r in self.con.execute(
@@ -256,15 +288,45 @@ class MediaRepo:
             out[r["kind"]] = (r["c"], r["s"])
         return out
 
-    def mark_missing_pass(self, source_id: int) -> None:
-        """Pass-1 eines Rescans: alles als missing markieren. Der Scan setzt
-        gefundene Dateien per upsert zurück auf present."""
+    def known_files(self, source_id: int) -> dict[str, tuple[int, int, float]]:
+        """rel_path -> (id, size, mtime) of the recorded files of a source."""
+        return {r[0]: (r[1], r[2], r[3]) for r in self.con.execute(
+            "SELECT rel_path, id, size, mtime FROM media_files"
+            " WHERE source_id=?", (source_id,))}
+
+    def get_meta(self, file_id: int, key: str) -> str:
+        r = self.con.execute(
+            "SELECT value FROM media_metadata WHERE file_id=? AND key=?",
+            (file_id, key)).fetchone()
+        return r[0] if r else ""
+
+    def set_meta(self, file_id: int, key: str, value: str) -> None:
         self.con.execute(
-            "UPDATE media_files SET status='missing' WHERE source_id=?", (source_id,))
+            "INSERT OR REPLACE INTO media_metadata (file_id, key, value)"
+            " VALUES (?,?,?)", (file_id, key, value))
         self.con.commit()
 
-    def missing_count(self, source_id: int | None = None) -> int:
+    def mark_missing_pass(self, source_id: int, kind: str = "",
+                          prefix: str = "") -> None:
+        """Pass-1 eines Rescans: alles als missing markieren. Der Scan setzt
+        gefundene Dateien per upsert zurück auf present."""
+        q = ("UPDATE media_files SET status='missing' WHERE source_id=?"
+             " AND status<>'removed'")
+        args: list = [source_id]
+        if kind:                      # a limited run only judges its scope
+            q += " AND kind=?"
+            args.append(kind)
+        if prefix:
+            q += " AND substr(rel_path, 1, ?)=?"
+            args += [len(prefix), prefix]
+        self.con.execute(q, args)
+        self.con.commit()
+
+    def missing_count(self, source_id: int | None = None,
+                      active_only: bool = False) -> int:
         q = "SELECT COUNT(*) FROM media_files WHERE status='missing'"
+        if active_only:
+            q += f" AND {active_clause()}"
         args: list = []
         if source_id is not None:
             q += " AND source_id=?"; args.append(source_id)
@@ -446,10 +508,13 @@ class GroupRepo:
             self.con.commit()
         return gid
 
-    def members(self, group_id: int) -> list[MediaFile]:
+    def members(self, group_id: int,
+                job_ids: set | None = None) -> list[MediaFile]:
+        clause, args = scan_clause(job_ids, "m.")
         rows = self.con.execute(
             "SELECT m.* FROM media_files m JOIN duplicate_members d"
-            " ON d.file_id=m.id WHERE d.group_id=? ORDER BY m.id", (group_id,)).fetchall()
+            " ON d.file_id=m.id WHERE d.group_id=? AND m.status<>'removed'"
+            f" AND {clause} ORDER BY m.id", (group_id, *args)).fetchall()
         return [_row_to_file(r) for r in rows]
 
     def group_ids_for_file(self, file_id: int) -> list[int]:
@@ -499,6 +564,33 @@ class GroupRepo:
             self.con.execute(
                 "DELETE FROM duplicate_groups WHERE id=?", (group_id,))
         self.con.commit()
+
+    def ids_for_source(self, source_id: int) -> list[int]:
+        return [r[0] for r in self.con.execute(
+            "SELECT DISTINCT d.group_id FROM duplicate_members d JOIN"
+            " media_files m ON m.id=d.file_id WHERE m.source_id=?",
+            (source_id,))]
+
+    def prune(self, group_ids: list[int]) -> None:
+        """After files were forgotten: drop groups without a partner, give
+        the others a new original if theirs is gone."""
+        with self.con:
+            for gid in group_ids:
+                left = self.file_ids(gid)
+                if len(left) < 2:
+                    self.con.execute(
+                        "DELETE FROM duplicate_groups WHERE id=?", (gid,))
+                    continue
+                if self.get(gid)["original_file_id"] in left:
+                    continue
+                original = min(left)
+                self.con.execute(
+                    "UPDATE duplicate_groups SET original_file_id=?,"
+                    " decision=NULL WHERE id=?", (original, gid))
+                self.con.execute(
+                    "UPDATE duplicate_members SET role=CASE WHEN file_id=?"
+                    " THEN 'original' ELSE 'member' END WHERE group_id=?",
+                    (original, gid))
 
     def drop_member(self, file_id: int) -> None:
         """Take a changed file out of its groups (caller commits)."""
@@ -553,12 +645,43 @@ class GroupRepo:
 
     def list_paged(self, offset: int, limit: int,
                    category: DuplicateCategory | None = None,
-                   only_pending: bool = False) -> tuple[list[sqlite3.Row], int]:
+                   only_pending: bool = False,
+                   kind: str = "",
+                   job_ids: set | None = None
+                   ) -> tuple[list[sqlite3.Row], int]:
         cond, args = [], []
+        if job_ids is not None:
+            # hide a group when fewer than two of its files would be shown
+            clause, values = scan_clause(job_ids, "m.")
+            members = ("(SELECT COUNT(*) FROM duplicate_members d JOIN"
+                       " media_files m ON m.id=d.file_id WHERE"
+                       " d.group_id=duplicate_groups.id AND"
+                       " m.status<>'removed'")
+            cond.append(f"{members} AND {clause}) >= MAX(1, MIN(2, {members})))")
+            args.extend(values)
+        # groups reduced to a single file by removing are done
+        cond.append("NOT (EXISTS (SELECT 1 FROM duplicate_members d JOIN"
+                    " media_files m ON m.id=d.file_id WHERE d.group_id="
+                    "duplicate_groups.id AND m.status='removed') AND (SELECT"
+                    " COUNT(*) FROM duplicate_members d JOIN media_files m ON"
+                    " m.id=d.file_id WHERE d.group_id=duplicate_groups.id AND"
+                    " m.status<>'removed') < 2)")
+        # leftovers of removed sources (older versions) have no members
+        cond.append("EXISTS (SELECT 1 FROM duplicate_members d WHERE"
+                    " d.group_id=duplicate_groups.id)")
+        if kind:                                    # 'image' or 'video'
+            cond.append("EXISTS (SELECT 1 FROM duplicate_members d JOIN"
+                        " media_files m ON m.id=d.file_id WHERE"
+                        " d.group_id=duplicate_groups.id AND m.kind=?)")
+            args.append(kind)
         if category is not None:
             cond.append("category=?"); args.append(category.value)
-        if only_pending:
+        if only_pending:    # no group decision, no file marked for removal
             cond.append("decision IS NULL")
+            cond.append("NOT EXISTS (SELECT 1 FROM duplicate_members d JOIN"
+                        " media_metadata x ON x.file_id=d.file_id AND"
+                        " x.key='mark' AND x.value='remove'"
+                        " WHERE d.group_id=duplicate_groups.id)")
         where = (" WHERE " + " AND ".join(cond)) if cond else ""
         total = int(self.con.execute(
             f"SELECT COUNT(*) FROM duplicate_groups{where}", args).fetchone()[0])
@@ -574,7 +697,12 @@ class GroupRepo:
             q += " WHERE category=?"; args.append(category.value)
         return int(self.con.execute(q, args).fetchone()[0])
 
-    def counts_by_category(self) -> dict[str, int]:
+    def counts_by_category(self, job_ids: set | None = None
+                           ) -> dict[str, int]:
+        if job_ids is not None:
+            counts = {c.value: self.list_paged(0, 0, c, job_ids=job_ids)[1]
+                      for c in DuplicateCategory}
+            return {k: v for k, v in counts.items() if v}
         return {r["category"]: r["c"] for r in self.con.execute(
             "SELECT category, COUNT(*) c FROM duplicate_groups GROUP BY category")}
 
@@ -610,12 +738,19 @@ class DecisionRepo:
             "SELECT * FROM user_decisions WHERE file_id=? ORDER BY id",
             (file_id,)).fetchall()
 
-    def list_paged(self, offset: int, limit: int) -> tuple[list[sqlite3.Row], int]:
+    def list_paged(self, offset: int, limit: int,
+                   job_ids: set | None = None
+                   ) -> tuple[list[sqlite3.Row], int]:
+        where, args = "", []
+        if job_ids is not None:
+            clause, args = scan_clause(job_ids)
+            where = (" WHERE file_id IN (SELECT id FROM media_files"
+                     f" WHERE {clause})")
         total = int(self.con.execute(
-            "SELECT COUNT(*) FROM user_decisions").fetchone()[0])
+            f"SELECT COUNT(*) FROM user_decisions{where}", args).fetchone()[0])
         rows = self.con.execute(
-            "SELECT * FROM user_decisions ORDER BY id DESC LIMIT ? OFFSET ?",
-            (limit, offset)).fetchall()
+            f"SELECT * FROM user_decisions{where} ORDER BY id DESC"
+            " LIMIT ? OFFSET ?", [*args, limit, offset]).fetchall()
         return rows, total
 
 
@@ -624,11 +759,22 @@ class ScanJobRepo:
         self.con = con
         # Set by a worker thread: cancel without a second DB writer.
         self.cancel_event = None
+        # Set by a worker thread: live progress (phase, done, total).
+        self.on_tick = None
+
+    def tick(self, phase: str, done: int, total: int = 0) -> None:
+        """Report live progress; total 0 means unknown."""
+        if self.on_tick is not None:
+            self.on_tick(phase, done, total)
 
     def create(self, source_id: int | None) -> int:
+        # never reuse a number: files still point to deleted entries
         cur = self.con.execute(
-            "INSERT INTO scan_jobs (source_id, status, phase) VALUES (?, 'pending',"
-            " 'enumerate')", (source_id,))
+            "INSERT INTO scan_jobs (id, source_id, status, phase) VALUES ("
+            "1 + MAX(COALESCE((SELECT MAX(id) FROM scan_jobs), 0),"
+            " COALESCE((SELECT MAX(last_scan_job) FROM media_files), 0),"
+            " COALESCE((SELECT MAX(first_seen_job) FROM media_files), 0)),"
+            " ?, 'pending', 'enumerate')", (source_id,))
         self.con.commit()
         return int(cur.lastrowid)
 
@@ -658,7 +804,8 @@ class ScanJobRepo:
                 (status.value, phase.value if phase else None, job_id))
         else:
             self.con.execute(
-                "UPDATE scan_jobs SET status=?, phase=COALESCE(?,phase) WHERE id=?",
+                "UPDATE scan_jobs SET status=?, phase=COALESCE(?,phase),"
+                " started_at=COALESCE(started_at, datetime('now')) WHERE id=?",
                 (status.value, phase.value if phase else None, job_id))
         self.con.commit()
 
@@ -671,6 +818,32 @@ class ScanJobRepo:
             " files_error=COALESCE(?,files_error) WHERE id=?",
             (found, hashed, errors, job_id))
         self.con.commit()
+
+    def delete(self, job_id: int, results: bool = False) -> int:
+        """Remove the log entry; with results also what the database knows
+        about the files of this scan. Files on disk are never touched."""
+        removed = 0
+        if results:
+            groups = GroupRepo(self.con)
+            chosen = "SELECT id FROM media_files WHERE last_scan_job=?"
+            affected = [r[0] for r in self.con.execute(
+                "SELECT DISTINCT group_id FROM duplicate_members"
+                f" WHERE file_id IN ({chosen})", (job_id,))]
+            with self.con:
+                self.con.execute(
+                    f"DELETE FROM scan_errors WHERE file_id IN ({chosen})", (job_id,))
+                removed = self.con.execute(
+                    "DELETE FROM media_files WHERE last_scan_job=?",
+                    (job_id,)).rowcount
+            groups.prune(affected)
+            with self.con:
+                self.con.execute(
+                    "UPDATE sources SET (file_count, byte_count) = (SELECT COUNT(*),"
+                    " COALESCE(SUM(size),0) FROM media_files m WHERE"
+                    " m.source_id=sources.id AND m.status='present')")
+        with self.con:
+            self.con.execute("DELETE FROM scan_jobs WHERE id=?", (job_id,))
+        return removed
 
     def set_cursor(self, job_id: int, cursor_path: str) -> None:
         self.con.execute(

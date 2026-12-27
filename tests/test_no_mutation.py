@@ -60,11 +60,19 @@ def _iter_calls(tree: ast.AST):
             yield node
 
 
+# app/organize/mover.py is the one sanctioned place that moves or copies source
+# media (user-requested "sort into target folder", with journal and undo).
+# tag_folder.py renames a source folder after the user confirmed it (DubScan_).
+_SANCTIONED = (os.path.join("organize", "mover.py"),
+               os.path.join("organize", "tag_folder.py"))
+
+
 def _files_in_app() -> list[str]:
     out = []
     for dirpath, _dirs, files in os.walk(_APP):
         for f in files:
-            if f.endswith(".py"):
+            path = os.path.join(dirpath, f)
+            if f.endswith(".py") and not path.endswith(_SANCTIONED):
                 out.append(os.path.join(dirpath, f))
     return sorted(out)
 
@@ -72,13 +80,13 @@ def _files_in_app() -> list[str]:
 # dokumentierte Fundstellen (Befund mdm-security): genau 4 Mutationen in
 # app/ — alle schreiben nach config/data/cache, KEINE auf einem
 # Quellpfad. (os.remove=91 connection.py: Backup-Datei, Zeile verschoben
-# durch F-17-Fix in backup_db; os.replace=77 config.py: app.json;
+# durch F-17-Fix in backup_db; os.replace=81 config.py: app.json;
 #  os.replace/remove=41/45 thumbs.py: Cache-Whitelist.)
 _KNOWN_MUTATIONS: set[str] = {
-    "os.replace:77@app/core/config.py",
+    "os.replace:83@app/core/config.py",
     "os.remove:91@app/database/connection.py",
-    "os.replace:41@app/viewer/thumbs.py",
-    "os.remove:45@app/viewer/thumbs.py",
+    "os.replace:42@app/viewer/thumbs.py",
+    "os.remove:46@app/viewer/thumbs.py",
 }
 
 
@@ -237,4 +245,4 @@ class TestNoMutation:
                 if name in ("os.remove", "os.replace"):
                     assert rel in allowed, (rel, hits)
         t = found["app/viewer/thumbs.py"]
-        assert all(ln in ("os.replace:41", "os.remove:45") for ln in t), t
+        assert all(ln in ("os.replace:42", "os.remove:46") for ln in t), t

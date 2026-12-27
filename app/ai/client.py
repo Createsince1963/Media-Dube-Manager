@@ -21,6 +21,7 @@ import requests
 
 from app.core.config import AppConfig
 from app.core.models import MediaFile
+from app.core.i18n import tr
 
 DEFAULT_TIMEOUT_S = 60.0
 MAX_IMAGE_BYTES = 8 * 1024 * 1024   # Data-URI-Cap (Riesendaten vermeiden)
@@ -175,17 +176,17 @@ class AiClient:
         try:
             resp = requests.get(url, timeout=self._timeout)
         except requests.Timeout:
-            return False, f"Timeout nach {self._timeout:g} s ({url})."
+            return False, tr('Timeout nach {:g} s ({}).').format(self._timeout, url)
         except requests.RequestException as exc:
-            return False, f"Nicht erreichbar: {url} — {exc}"
+            return False, tr('Nicht erreichbar: {} — {}').format(url, exc)
         if resp.status_code >= 400:
-            return False, f"HTTP {resp.status_code} bei {url}."
+            return False, tr('HTTP {} bei {}.').format(resp.status_code, url)
         try:
             data = resp.json()
             n = len(data.get("data") or [])
         except ValueError:
-            return True, "Server erreichbar (Antwort kein JSON — ok für Test)."
-        return True, f"Server erreichbar — {n} Modell(e) gemeldet."
+            return True, tr("Server erreichbar (Antwort kein JSON — ok für Test).")
+        return True, tr('Server erreichbar — {} Modell(e) gemeldet.').format(n)
 
     # ------------------------------------------------------------ intern
     def _post(self, path: str, payload: dict) -> dict:
@@ -194,17 +195,17 @@ class AiClient:
             resp = requests.post(url, json=payload, timeout=self._timeout)
         except requests.Timeout as exc:
             raise AiClientError(
-                f"Timeout nach {self._timeout:g} s ({url}).") from exc
+                tr('Timeout nach {:g} s ({}).').format(self._timeout, url)) from exc
         except requests.RequestException as exc:
-            raise AiClientError(f"Anfrage fehlgeschlagen: {url} — {exc}") from exc
+            raise AiClientError(tr('Anfrage fehlgeschlagen: {} — {}').format(url, exc)) from exc
         if resp.status_code >= 400:
             raise AiClientError(
-                f"HTTP {resp.status_code} bei {url}: {resp.text[:300]}")
+                tr('HTTP {} bei {}: {}').format(resp.status_code, url, resp.text[:300]))
         try:
             return resp.json()
         except ValueError as exc:
             raise AiClientError(
-                f"Antwort kein JSON: {resp.text[:300]}") from exc
+                tr('Antwort kein JSON: {}').format(resp.text[:300])) from exc
 
     @staticmethod
     def _data_uri(path: str) -> str | None:

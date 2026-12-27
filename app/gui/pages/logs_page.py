@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 
 from app.core.logging_setup import QtLogHandler
 from app.gui.app_context import AppContext
+from app.core.i18n import tr
 
 _MAX_LINES = 5000
 
@@ -31,17 +32,17 @@ class LogsPage(QWidget):
         sl = QVBoxLayout(side)
         sl.setContentsMargins(6, 0, 0, 0)
         self.ed_filter = QLineEdit()
-        self.ed_filter.setPlaceholderText("Filter (Text) …")
+        self.ed_filter.setPlaceholderText(tr("Filter (Text) …"))
         sl.addWidget(self.ed_filter)
         self.cmb_level = QComboBox()
-        self.cmb_level.addItems(("ALLE", "DEBUG", "INFO", "WARNING", "ERROR"))
+        self.cmb_level.addItems((tr("ALLE"), "DEBUG", "INFO", "WARNING", "ERROR"))
         sl.addWidget(self.cmb_level)
-        self.chk_pause = QPushButton("Pausieren")
+        self.chk_pause = QPushButton(tr("Pausieren"))
         self.chk_pause.setCheckable(True)
         sl.addWidget(self.chk_pause)
-        self.btn_clear = QPushButton("Leeren")
+        self.btn_clear = QPushButton(tr("Leeren"))
         sl.addWidget(self.btn_clear)
-        self.btn_file = QPushButton("app.log öffnen")
+        self.btn_file = QPushButton(tr("app.log öffnen"))
         self.btn_file.clicked.connect(self._open_file)
         sl.addWidget(self.btn_file)
         sl.addStretch(1)
@@ -70,7 +71,7 @@ class LogsPage(QWidget):
     def _matches(self, level: str, msg: str) -> bool:
         want = self.cmb_level.currentText()
         order = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40}
-        if want != "ALLE" and order.get(level, 20) < order.get(want, 0):
+        if self.cmb_level.currentIndex() > 0 and order.get(level, 20) < order.get(want, 0):
             return False
         filt = self.ed_filter.text().strip().lower()
         return (not filt) or (filt in msg.lower())
@@ -88,7 +89,7 @@ class LogsPage(QWidget):
                 tail = f.read()[-200_000:]
             self.edit.setPlainText(tail)
         except OSError as e:
-            self.edit.setPlainText(f"(app.log nicht lesbar: {e})")
+            self.edit.setPlainText(tr('(app.log nicht lesbar: {})').format(e))
 
 
 class _RecordSignal:

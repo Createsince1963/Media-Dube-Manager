@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from PIL import Image
 
+from app.core import video_cv
 from app.core.config import AppConfig
 from app.core.models import (DuplicateCategory, MediaKind, ScanStatus,
                              ScanPhase)
@@ -59,6 +60,8 @@ def ffprobe_json(path: str, ffprobe_exe: str, timeout: int = 30) -> dict:
     Subprocess immer als Argument-Liste. Bei Fehler (exit≠0, JSON kaputt)
     → leeres dict.
     """
+    if not ffprobe_exe:
+        return video_cv.probe(path)
     cmd = [ffprobe_exe, "-v", "error",
            "-select_streams", "v:0",
            "-show_entries", "stream=width,height,codec_name,duration",
@@ -137,6 +140,14 @@ def frame_hashes(path: str, ffmpeg_exe: str, n_samples: int,
              if duration > 0 else [0.0])
     frame_bytes = width * width * 3
     out: list[int] = []
+    if not ffmpeg_exe:                      # OpenCV fallback
+        for frame in video_cv.frames(path, times):
+            if frame is None:
+                if out:
+                    out.append(out[-1])
+                continue
+            out.append(_dhash_array(video_cv.resized(frame, width, width)))
+        return out if len(out) * 2 >= len(times) else []
     for t in times:
         cmd = [ffmpeg_exe, "-v", "error", "-ss", f"{t:.3f}", "-i", path,
                "-frames:v", "1", "-vf", f"scale={width}:{width}",
@@ -211,17 +222,25 @@ def stage_d(repos: Repositories, config: AppConfig,
     # ------------------------------------------------------------ fingerprint
     clusters = []
     evaluated: set[int] = set()
+    seen = 0
+    backend = "ff" if config.ffmpeg_ok else "cv"
+    cache_key = f"vfp:{backend}:{n_samples}"
     for i, (key, members) in enumerate(sorted(buckets.items())):
+        if len(members) < 2:            # nothing to compare with, no decoding
+            seen += len(members)
+            continue
         if job_id is not None and i % _CANCEL_EVERY == 0:
             job = repos.jobs.get(job_id)
             if job and job.cancel_requested:
                 repos.jobs.set_status(job_id, ScanStatus.CANCELLED,
                                       ScanPhase.VIDEO)
                 return {"probed": probed, "hashed": hashed,
-                        "groups_d": groups_d, "errors": errors,
+                        "groups_d": 0, "errors": errors,
                         "cancelled": True}
         fps: dict[int, VideoFingerprint] = {}
         for m in members:
+            seen += 1
+            repos.jobs.tick("video", seen, len(videos))
             job = repos.jobs.get(job_id) if job_id is not None else None
             if job and job.cancel_requested:
                 repos.jobs.set_status(job_id, ScanStatus.CANCELLED,
@@ -233,8 +252,11 @@ def stage_d(repos: Repositories, config: AppConfig,
                 errors += 1
                 continue
             probed += 1
-            hashes = frame_hashes(m.full_path, config.ffmpeg_exe,
-                                  n_samples, info["duration"])
+            cached = repos.media.get_meta(m.id, cache_key)
+            hashes = VideoFingerprint.from_hex(cached).hashes if cached else \
+                frame_hashes(m.full_path,
+                                  config.ffmpeg_exe if config.ffmpeg_ok else "",
+                             n_samples, info["duration"])
             if not hashes:
                 repos.errors.add(m.id, m.full_path, "video",
                                  "frame_hashes leer (Dekodierung)",
@@ -245,6 +267,8 @@ def stage_d(repos: Repositories, config: AppConfig,
                                   info["height"], info["codec"], hashes)
             hashed += 1
             fps[m.id] = fp
+            if not cached:
+                repos.media.set_meta(m.id, cache_key, fp.to_hex())
             evaluated.add(m.id)
             if on_progress is not None:
                 on_progress(hashed, len(todo) or 1)
@@ -266,7 +290,11 @@ def stage_d(repos: Repositories, config: AppConfig,
 
 def _probe_cached(m, repos: Repositories, config: AppConfig) -> dict:
     """ffprobe-Ergebnis; setzt width/height/duration_s in media_files."""
-    info = ffprobe_json(m.full_path, config.ffprobe_exe)
+    if m.width > 0 and m.duration_s > 0:      # reset when the file changes
+        return {"width": m.width, "height": m.height,
+                "duration": m.duration_s, "codec": ""}
+    info = ffprobe_json(m.full_path,
+                        config.ffprobe_exe if config.ffmpeg_ok else "")
     if not info or (info["width"] == 0 and info["duration"] == 0.0):
         return {}
     repos.media.set_av(m.id, info["width"], info["height"],

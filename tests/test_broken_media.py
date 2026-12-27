@@ -74,7 +74,7 @@ class TestBrokenImage:
         blob = b"A" * 300
         _mk(root, "a.png", blob)
         _mk(root, "b.png", blob)
-        _mk(root, "broken.png", b"PNG" + b"z" * 50)
+        _mk(root, "broken.png", b"z" * 300)   # same size: gets hashed
         src = attach_source(repos, "S", root)
         job = repos.jobs.create(src.id)
         walk_source(src, job, repos, config)

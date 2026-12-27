@@ -151,3 +151,36 @@ class TestStageA:
         repos.con.commit()
         second = stage_a(repos, config)
         assert len(second) == len(first)
+
+class TestPrefilter:
+    def test_full_hash_only_on_size_and_partial_collision(
+            self, repos, tmp_path, config):
+        from app.core.models import MediaKind
+        src = attach_source(repos, "S", str(tmp_path))
+        blk = 1024 * 1024
+        config.values["hash_block_mib"] = 1
+        base = os.urandom(3 * blk)
+        files = {
+            "same_a.mp4": base,
+            "same_b.mp4": base,
+            "middle.mp4": base[:blk + 10] + b"x" + base[blk + 11:],
+            "head.mp4": b"y" + base[1:],
+            "lonely.mp4": os.urandom(100),
+        }
+        ids = {}
+        for name, data in files.items():
+            p = tmp_path / name
+            p.write_bytes(data)
+            ids[name] = repos.media.upsert(
+                src.id, name, str(p), MediaKind.VIDEO, len(data), 1.0)[0]
+        created = stage_a(repos, config)
+
+        def row(name):
+            return repos.hashes.get(ids[name])
+
+        assert row("lonely.mp4") is None
+        assert row("head.mp4")["sha256"] == ""
+        assert row("middle.mp4")["sha256"] != row("same_a.mp4")["sha256"] != ""
+        assert len(created) == 1
+        assert sorted(repos.groups.file_ids(created[0])) == sorted(
+            [ids["same_a.mp4"], ids["same_b.mp4"]])

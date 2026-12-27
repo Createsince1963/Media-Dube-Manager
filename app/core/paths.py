@@ -7,6 +7,7 @@ Umschreibbar für Tests (tmp-Projekt) über ApplicationPaths(base=...).
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 
 
@@ -28,12 +29,19 @@ class ApplicationPaths:
 
     @classmethod
     def auto(cls) -> "ApplicationPaths":
+        if getattr(sys, "frozen", False):     # exe: user data lies next to it
+            return cls(base=os.path.dirname(os.path.abspath(sys.executable)))
         return cls(base=_find_project_root())
 
     # Verzeichnisse
     @property
     def root(self) -> str:
         return self.base
+
+    @property
+    def resource_dir(self) -> str:
+        """Read-only files shipped with the app (help, VERSION)."""
+        return getattr(sys, "_MEIPASS", self.base) if getattr(sys, "frozen", False) else self.base
 
     @property
     def config_dir(self) -> str:
@@ -61,7 +69,7 @@ class ApplicationPaths:
 
     @property
     def docs_dir(self) -> str:
-        return os.path.join(self.base, "docs")
+        return os.path.join(self.resource_dir, "docs")
 
     @property
     def scripts_dir(self) -> str:
@@ -86,7 +94,7 @@ class ApplicationPaths:
 
     @property
     def version_file(self) -> str:
-        return os.path.join(self.base, "VERSION")
+        return os.path.join(self.resource_dir, "VERSION")
 
     def ensure_dirs(self) -> None:
         for d in (self.config_dir, self.data_dir, self.thumb_dir,

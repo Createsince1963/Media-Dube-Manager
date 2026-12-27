@@ -23,8 +23,6 @@ from app.core.models import DuplicateCategory, ScanStatus, ScanPhase
 from app.database.repositories import Repositories
 from app.duplicates.groups import sync_groups
 
-_CANCEL_EVERY = 1            # Dateien zwischen zwei Cancel-Prüfungen
-
 ProgressFn = Callable[[int, int], None]   # (processed, total)
 
 
@@ -88,12 +86,85 @@ def hash_file(file_id: int, path: str, size: int, repos: Repositories,
         return "", ""
 
 
+# Only files whose size occurs more than once can have an exact duplicate.
+_CANDIDATES = (
+    "SELECT m.id, m.full_path, m.size, m.status, h.partial_sha256, h.sha256"
+    " FROM media_files m LEFT JOIN file_hashes h ON h.file_id=m.id"
+    " WHERE m.size IN (SELECT size FROM media_files GROUP BY size"
+    " HAVING COUNT(*) > 1) ORDER BY m.id")
+
+
+def _hash_candidates(repos: Repositories, config: AppConfig,
+                     job_id: int | None,
+                     on_progress: ProgressFn | None) -> tuple[int, bool]:
+    """Hash in two passes: partial hash for equal sizes, full hash only for
+    equal (size, partial hash). Returns (files read, cancelled)."""
+    blk_mib = int(config.get("hash_block_mib", 4))
+    read: set[int] = set()
+
+    def cancelled() -> bool:
+        if job_id is None:
+            return False
+        job = repos.jobs.get(job_id)
+        return bool(job and job.cancel_requested)
+
+    def failed(row, exc: OSError) -> None:
+        repos.errors.add(row["id"], row["full_path"], "sha256", str(exc),
+                         type(exc).__name__.lower())
+
+    # pass 1: partial hashes
+    todo = [r for r in repos.con.execute(_CANDIDATES).fetchall()
+            if r["status"] == "present" and not r["partial_sha256"]]
+    for i, row in enumerate(todo):
+        if cancelled():
+            repos.con.commit()
+            return len(read), True
+        repos.jobs.tick("partial", i + 1, len(todo))
+        try:
+            part = partial_sha256(row["full_path"], blk_mib)
+        except OSError as exc:
+            failed(row, exc)
+            continue
+        repos.hashes.set_partial(row["id"], row["size"], part)
+        read.add(row["id"])
+        # Up to two blocks the partial hash already covers the whole file.
+        if row["size"] <= 2 * blk_mib * 1024 * 1024:
+            repos.hashes.set_full(row["id"], row["size"], part)
+        elif i % 200 == 199:
+            repos.con.commit()
+    repos.con.commit()
+
+    # pass 2: full hashes where size and partial hash collide
+    by_key: dict[tuple[int, str], list] = {}
+    for row in repos.con.execute(_CANDIDATES).fetchall():
+        if row["partial_sha256"]:
+            key = (row["size"], row["partial_sha256"])
+            by_key.setdefault(key, []).append(row)
+    todo = [r for rows in by_key.values() if len(rows) >= 2 for r in rows
+            if r["status"] == "present" and not r["sha256"]]
+    for i, row in enumerate(todo):
+        if cancelled():
+            return len(read), True
+        repos.jobs.tick("full", i + 1, len(todo))
+        try:
+            full = full_sha256(row["full_path"], blk_mib)
+        except OSError as exc:
+            failed(row, exc)
+            continue
+        repos.hashes.set_full(row["id"], row["size"], full)
+        read.add(row["id"])
+        if on_progress is not None:
+            on_progress(i + 1, len(todo))
+    return len(read), False
+
+
 def stage_a(repos: Repositories, config: AppConfig,
             job_id: int | None = None,
             on_progress: ProgressFn | None = None) -> list[int]:
     """Stufe A: gleiche Größe → Partial-Vorfilter → Vollhash → Kategorie A.
 
-    - Alle present-Dateien ohne Vollhash werden gehasht (Hash-Caching).
+    - Full hashes only for files that collide in size and partial hash
+      (cached between runs).
     - Danach: je SHA-256-Gruppe mit ≥ 2 Mitgliedern eine DuplicateGroup
       (Kategorie A); bereits existente Gruppe mit gleichem Fingerprint wird
       nicht dupliziert.
@@ -107,26 +178,8 @@ def stage_a(repos: Repositories, config: AppConfig,
         repos.jobs.set_status(job_id, ScanStatus.RUNNING, ScanPhase.HASH)
 
     # ------------------------------------------------------------ hashen
-    todo = list(repos.hashes.iter_unhashed())
-    total = len(todo)
-    done = 0
-    broken: set[int] = set()
-    for i, fid in enumerate(todo):
-        if job_id is not None and i % _CANCEL_EVERY == 0:
-            job = repos.jobs.get(job_id)
-            if job and job.cancel_requested:
-                cancel_requested = True
-                break
-        mf = repos.media.get(fid)
-        if mf is None:
-            continue
-        part, full = hash_file(fid, mf.full_path, mf.size, repos, config)
-        if full:
-            done += 1
-            if on_progress is not None:
-                on_progress(done, total)
-        else:
-            broken.add(fid)
+    done, cancel_requested = _hash_candidates(repos, config, job_id,
+                                              on_progress)
     if job_id is not None:
         repos.jobs.update_progress(job_id, hashed=done)
     if cancel_requested:

@@ -18,13 +18,17 @@ abgebrochene Phase).
 """
 from __future__ import annotations
 
+import os
+
 from app.core.config import AppConfig
 from app.core.models import ScanStatus, ScanPhase
 from app.database.repositories import Repositories
+from app.scanner.options import ScanOptions
 from app.scanner.walker import walk_source
 from app.duplicates.sha256 import stage_a
 from app.duplicates.phash import stage_bc
 from app.duplicates.video_fp import stage_d
+from app.core.i18n import tr
 
 
 def _job_cancelled(repos: Repositories, job_id: int | None) -> bool:
@@ -35,13 +39,15 @@ def _job_cancelled(repos: Repositories, job_id: int | None) -> bool:
 
 
 def run_pipeline(repos: Repositories, config: AppConfig,
-                 job_id: int) -> dict:
+                 job_id: int, options: ScanOptions | None = None) -> dict:
     """Kompletter Scan-/Dubletten-Lauf für einen Scan-Job.
 
     Fortschritt läuft über ScanJobRepo.update_progress (GUI pollt den Job);
     Callbacks je Datei liefert walk_source(stages intern).
     """
+    opts = options or ScanOptions()
     summary: dict = {
+        "remaining": 0,
         "sources": 0, "found": 0, "new": 0, "changed": 0, "errors": 0,
         "a_groups": 0, "b_groups": 0, "c_groups": 0, "d_groups": 0,
         "e_groups": 0, "videos_hashed": 0, "videos_probed": 0,
@@ -54,6 +60,7 @@ def run_pipeline(repos: Repositories, config: AppConfig,
 
     # ------------------------------------------------------------ enumerate
     repos.jobs.set_status(job_id, ScanStatus.RUNNING, ScanPhase.ENUMERATE)
+    taken = 0
     for src_id in source_ids:
         source = repos.sources.get(src_id)
         if source is None or source.id is None or not source.active:
@@ -63,9 +70,24 @@ def run_pipeline(repos: Repositories, config: AppConfig,
             summary["cancelled_at"] = ScanPhase.ENUMERATE.value
             break
         summary["sources"] += 1
+        prefix = ""
+        if opts.folder:
+            rel = os.path.relpath(opts.folder, source.root_path)
+            if not os.path.isdir(opts.folder):
+                repos.errors.add(None, opts.folder, "enumerate",
+                                 tr("Ordner nicht erreichbar"), "folder_missing")
+                summary["errors"] += 1
+                continue
+            prefix = "" if rel == "." else rel.replace("\\", "/") + "/"
+        budget = (max(0, opts.limit - taken) if opts.limit > 0 else None)
         was_present = repos.media.present_ids(source.id)
-        repos.media.mark_missing_pass(source.id)
-        res = walk_source(source, job_id, repos, config)
+        scope = {k: v for k, v in (("kind", opts.kind),
+                                  ("prefix", prefix)) if v}
+        repos.media.mark_missing_pass(source.id, **scope)
+        res = walk_source(source, job_id, repos, config, options=opts,
+                          budget=budget)
+        taken += res.taken
+        summary["remaining"] += res.remaining
         if res.cancelled:
             # Files not visited yet are unknown, not missing.
             repos.media.restore_present(was_present)
@@ -103,7 +125,8 @@ def run_pipeline(repos: Repositories, config: AppConfig,
         return summary
 
     # ------------------------------------------------------------ stage B/C
-    bc = stage_bc(repos, config, job_id=job_id)
+    bc = (stage_bc(repos, config, job_id=job_id)
+          if opts.kind != "video" else {})
     summary["b_groups"] = int(bc.get("groups_b", 0))
     summary["c_groups"] = int(bc.get("groups_c", 0))
     summary["e_groups"] = int(bc.get("groups_e", 0))
@@ -114,7 +137,9 @@ def run_pipeline(repos: Repositories, config: AppConfig,
         return summary
 
     # ------------------------------------------------------------ stage D
-    if config.ffmpeg_ok:
+    if opts.kind == "image":
+        pass
+    elif config.video_ok:
         d = stage_d(repos, config, job_id=job_id)
         summary["videos_probed"] = int(d.get("probed", 0))
         summary["videos_hashed"] = int(d.get("hashed", 0))
@@ -126,8 +151,8 @@ def run_pipeline(repos: Repositories, config: AppConfig,
                                   ScanPhase.VIDEO)
             return summary
     else:
-        repos.errors.add(None, "", "video", "ffmpeg/ffprobe nicht verfügbar"
-                         " (config.ffmpeg_dir)", "no_ffmpeg")
+        repos.errors.add(None, "", "video", tr("Videovergleich nicht möglich: weder"
+                         " ffmpeg noch OpenCV verfügbar"), "no_ffmpeg")
 
     # ------------------------------------------------------------ group/done
     repos.jobs.set_status(job_id, ScanStatus.RUNNING, ScanPhase.GROUP)

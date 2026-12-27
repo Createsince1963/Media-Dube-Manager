@@ -52,6 +52,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from PySide6.QtWidgets import QApplication
     from app.gui.theme import apply_theme
+    from app.gui.language import apply_language
     from app.gui.main_window import MainWindow
 
     app = QApplication(sys.argv[:1])
@@ -62,8 +63,9 @@ def main(argv: list[str] | None = None) -> int:
         ctx.dark = True
         ctx.save_config()
 
-    win = MainWindow(ctx)
-    win.show()
+    apply_language(app, ctx.config.get("language", "de"))
+    app.mdm_window = MainWindow(ctx)
+    app.mdm_window.show()
     log.info("GUI gestartet")
     rc = app.exec()
     ctx.close()

@@ -18,6 +18,7 @@ from io import BytesIO
 
 from PIL import Image, ImageOps
 
+from app.core import video_cv
 from app.core.config import AppConfig
 from app.core.models import MediaFile
 from app.core.paths import ApplicationPaths
@@ -102,6 +103,17 @@ def make_thumbnail(media: MediaFile, paths: ApplicationPaths,
     return dest
 
 
+def _cv_preview(src: str, dest: str, px: int) -> str | None:
+    for frame in video_cv.frames(src, [0.0]):
+        if frame is None:
+            break
+        img = Image.fromarray(frame)
+        img.thumbnail((px, px), Image.BICUBIC)
+        _atomic_jpeg(img, dest)
+        return dest
+    return None
+
+
 def make_video_preview(media: MediaFile, paths: ApplicationPaths,
                        config: AppConfig, index: int = 0) -> str | None:
     """Vorschau-JPEG (video_preview_px) für eine MediaFile: Frame `index`
@@ -120,7 +132,7 @@ def make_video_preview(media: MediaFile, paths: ApplicationPaths,
     if not src or not os.path.isfile(src):
         return None
     if not config.ffmpeg_ok:
-        return None
+        return _cv_preview(src, dest, px)
 
     data = _decode_first_frame(src, config.ffmpeg_exe, px)
     if not data:

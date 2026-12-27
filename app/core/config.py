@@ -11,8 +11,13 @@ import os
 from dataclasses import dataclass, field, asdict
 from typing import Any
 
+from app.core import video_cv
+
 DEFAULT_FFMPEG_CANDIDATES = (
+    r"C:\Users\mail\AI_Coworker_Claude\Tools_Central\Media\ffmpeg\bin",
     r"D:\@AI Tools\@Runtime\Tools\ffmpeg\bin",
+    r"C:\Users\mail\AI_Coworker_Claude\Tools_Central\ffmpeg\bin",
+    r"C:\ffmpeg\bin",
 )
 
 DEFAULTS: dict[str, Any] = {
@@ -37,7 +42,8 @@ DEFAULTS: dict[str, Any] = {
         "timeout_s": 60,
         "supports_vision": True,
     },
-    "theme": "light",
+    "theme": "dark",
+    "language": "de",
 }
 
 
@@ -63,7 +69,7 @@ class AppConfig:
             except (OSError, json.JSONDecodeError):
                 pass
         cfg = cls(values=values, path=path)
-        if not cfg.ffmpeg_dir:
+        if not cfg.ffmpeg_ok:
             cfg.ffmpeg_dir = _find_ffmpeg()
         return cfg
 
@@ -109,6 +115,11 @@ class AppConfig:
     @property
     def ffmpeg_ok(self) -> bool:
         return bool(self.ffmpeg_dir) and os.path.isfile(self.ffprobe_exe)
+
+    @property
+    def video_ok(self) -> bool:
+        """Videos can be analysed with ffmpeg or with the OpenCV fallback."""
+        return self.ffmpeg_ok or video_cv.available()
 
     @property
     def ai(self) -> dict[str, Any]:

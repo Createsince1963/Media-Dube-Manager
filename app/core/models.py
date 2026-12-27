@@ -16,6 +16,7 @@ class MediaKind(str, enum.Enum):
 class FileStatus(str, enum.Enum):
     PRESENT = "present"
     MISSING = "missing"
+    REMOVED = "removed"      # moved away by the user, can be undone
 
 
 class ScanStatus(str, enum.Enum):

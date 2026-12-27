@@ -50,10 +50,15 @@ class TestSelectOriginal:
     """Original-Scoring: Reihenfolge der fünf Kriterien, leere Liste,
      Determinismus, unbekannte Quelle."""
 
-    def test_priority_wins_over_everything(self):
+    def test_resolution_wins_over_priority(self):
         by = {1: _src(1, prio=2), 2: _src(2, prio=1)}
-        # (1) Priorität 1 schlägt alles (größere Datei, Auflösung, mtime, Pfad)
         m1 = _mf(10, 1, "a.png", size=999, w=1920, h=1080, mtime=1.0)
+        m2 = _mf(20, 2, "zzz.png", size=1, w=64, h=64, mtime=5000.0)
+        assert select_original([m1, m2], by) == 10
+
+    def test_priority_wins_when_resolution_equal(self):
+        by = {1: _src(1, prio=2), 2: _src(2, prio=1)}
+        m1 = _mf(10, 1, "a.png", size=999, w=64, h=64, mtime=1.0)
         m2 = _mf(20, 2, "zzz.png", size=1, w=64, h=64, mtime=5000.0)
         assert select_original([m1, m2], by) == 20
 
@@ -82,23 +87,8 @@ class TestSelectOriginal:
         assert select_original([a, b], by) == 10
 
     def test_full_ranking_order(self):
-        """Alle fünf Kriterien greifen in dieser Reihenfolge:
-        prio > size > resolution > mtime > rel_path.
-
-        Kandidaten (Prio 1, außer m2 mit Prio 2):
-          m1 (prio 1, size 200, res 20×20,  mtime 5.0, "b.png")
-          m2 (prio 2, size 900, res 50×50,  mtime 1.0, "a.png")
-          m3 (prio 1, size 200, res 20×20,  mtime 1.0, "a.png")
-          m4 (prio 1, size 200, res 10×10,  mtime 2.0, "a.png")
-          m5 (prio 1, size 100, res 50×50,  mtime 9.0, "a.png")
-        Rangfolge der Kriterien (Reihenfolge der Tuple-Elemente):
-          Stufe 1 prio:  m2 (2) vs. Rest (1) → m2 scheidet (Prio 1 besser).
-          Stufe 2 size:  m5 (100) < Rest (200) → m5 scheidet.
-          Stufe 3 res:   m4 (100) < m1/m3 (400) → m4 scheidet.
-          Stufe 4 mtime: m3 (1.0) < m1 (5.0) → m3 gewinnt.
-          (Stufe 5 rel_path bleibt als finaler Tiebreak ungenutzt —
-           identische Kandidaten auf Stufe 4 gäbe es hier nicht.)
-        """
+        """resolution > prio > size > mtime > rel_path: of the two largest
+        pictures m2 loses on priority, m5 (50x50, prio 1) wins."""
         by = {1: _src(1, prio=1), 2: _src(2, prio=2)}
         members = [
             _mf(1, 1, "b.png", size=200, w=20, h=20, mtime=5.0),   # mtime
@@ -107,7 +97,7 @@ class TestSelectOriginal:
             _mf(4, 1, "a.png", size=200, w=10, h=10, mtime=2.0),   # resolution
             _mf(5, 1, "a.png", size=100, w=50, h=50, mtime=9.0),   # size
         ]
-        assert select_original(members, by) == 3
+        assert select_original(members, by) == 5
 
     def test_empty_members_returns_none(self):
         assert select_original([], {}) is None

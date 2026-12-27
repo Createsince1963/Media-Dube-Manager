@@ -2,14 +2,15 @@
 """Originalauswahl-Scoring — deterministischer Vorschlag je Dublettengruppe.
 
 Ranking (nur diese Kriterien, in dieser Reihenfolge):
-  1. Quellen-Priorität (Source.priority, niedriger = besser)
-  2. Dateigröße absteigend
-  3. Auflösung (Bilder und Videos: width*height)
+  1. Auflösung (width*height), höher = besser
+  2. Quellen-Priorität (Source.priority, niedriger = besser)
+  3. Dateigröße absteigend
   4. mtime ältester (früher angelegt = eher Original)
   5. rel_path lexikalisch (finaler Tiebreak)
 """
 from __future__ import annotations
 
+from app.core import resolution
 from app.core.models import MediaFile, Source
 
 
@@ -29,9 +30,9 @@ def select_original(members: list[MediaFile],
 
     def key(m: MediaFile):
         return (
+            -resolution.pixels(m),
             prio(m),
             -m.size,
-            -(m.width * m.height),
             m.mtime,
             m.rel_path,
         )

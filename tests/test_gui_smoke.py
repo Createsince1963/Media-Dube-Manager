@@ -23,13 +23,13 @@ def win(paths) -> MainWindow:
     w.close()
 
 
-def test_eight_pages(win):
-    assert win.stack.count() == 8
+def test_all_pages(win):
+    assert win.stack.count() == 9
     names = [type(w).__name__ for w in
              (win.stack.widget(i) for i in range(win.stack.count()))]
     assert names == ["DashboardPage", "SourcesPage", "ScansPage",
                      "DuplicatesPage", "ViewerPage", "DecisionsPage",
-                     "SettingsPage", "LogsPage"]
+                     "HistoryPage", "SettingsPage", "LogsPage"]
 
 
 def test_nav_goto(win, qapp):

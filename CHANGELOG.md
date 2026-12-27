@@ -5,6 +5,15 @@ mdm-docs), Datumsangaben DD.MM.YYYY.
 
 ---
 
+## [0.3.0] — 27.12.2026
+
+### Hinzugefügt
+- Oberfläche Deutsch/Englisch, Hilfe (F1), Abfrage zur DB-Sicherung beim Beenden
+- Scans löschen/zurücksetzen, Kennzeichnung erfasster Ordner (DubScan_)
+- Höhere Auflösung als Original bevorzugt, Warnung bei Übergröße
+- Sicherheitsprüfung, Markierung defekter Dateien, Verschieben nach „defekt“
+- Windows-EXE über build_exe.bat
+
 ## [0.2.0] — 26./27.12.2026 — Fundament + Pipeline + GUI (in Arbeit)
 
 ### Hinzugefügt

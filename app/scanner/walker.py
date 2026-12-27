@@ -33,6 +33,7 @@ from app.core.config import AppConfig
 from app.core.models import MediaKind, Source
 from app.core.volumes import volume_info
 from app.database.repositories import Repositories
+from app.scanner.options import ScanOptions
 
 _CURSOR_EVERY = 200          # Dateien zwischen zwei Cursor-Schreibungen
 _BATCH_EVERY = 500           # Dateien zwischen zwei upsert_batch-Commits
@@ -49,6 +50,8 @@ class WalkResult:
     errors: int = 0
     cancelled: bool = False
     cursor_path: str = ""
+    taken: int = 0        # new or changed files accepted in this run
+    remaining: int = 0    # left for the next run because of the limit
 
 
 def _ext_sets(config: AppConfig) -> tuple[frozenset[str], frozenset[str]]:
@@ -75,7 +78,9 @@ def _is_reparse(ent: os.DirEntry) -> bool:
 
 def walk_source(source: Source, job_id: int, repos: Repositories,
                 config: AppConfig,
-                on_progress=None) -> WalkResult:
+                on_progress=None,
+                options: ScanOptions | None = None,
+                budget: int | None = None) -> WalkResult:
     """Enumeration einer Quelle.
 
     on_progress(file_id, found, new, changed, errors) — optional, je Datei.
@@ -90,6 +95,13 @@ def walk_source(source: Source, job_id: int, repos: Repositories,
     job = repos.jobs.get(job_id)
     cursor = (job.cursor_path or "") if job else ""
     start = _resume_start(root, cursor)
+    opts = options or ScanOptions()
+    if opts.folder and not cursor:
+        start = os.path.normpath(opts.folder)
+    if budget is None and opts.limit > 0:
+        budget = opts.limit
+    known = repos.media.known_files(source.id) if budget is not None else {}
+    postponed: list[int] = []     # changed files that wait for the next run
 
     res = WalkResult(cursor_path=start)
     batch: list[tuple] = []
@@ -158,6 +170,8 @@ def walk_source(source: Source, job_id: int, repos: Repositories,
             kind = MediaKind.VIDEO
         else:
             return
+        if opts.kind and kind.value != opts.kind:
+            return
         rel = os.path.relpath(full, root).replace("\\", "/")
         # Datei-Cursor: Der Cursor-Eintrag wurde in einem VORHERIGEN Lauf
         # verarbeitet → dieser Lauf beginnt im Ordner des Cursors; der
@@ -171,8 +185,19 @@ def walk_source(source: Source, job_id: int, repos: Repositories,
             res.errors += 1
             repos.jobs.update_progress(job_id, errors=res.errors)
             return
+        if budget is not None:
+            old = known.get(rel)
+            if old is None or old[1] != st.st_size \
+                    or abs(old[2] - st.st_mtime) > 1.0:
+                if res.taken >= budget:
+                    res.remaining += 1
+                    if old is not None:
+                        postponed.append(old[0])
+                    return
+                res.taken += 1
         batch.append((source.id, rel, full, kind, st.st_size, st.st_mtime, job_id))
         res.found += 1
+        repos.jobs.tick("enumerate", res.found)
         files_since_cancel_check += 1
         files_since_cursor += 1
 
@@ -274,6 +299,8 @@ def walk_source(source: Source, job_id: int, repos: Repositories,
 
     if batch:
         flush_batch()
+    if postponed:
+        repos.media.restore_present(postponed)
     if cancelled:
         # Cursor steht bereits auf dem abbrechenden Eintrag.
         save_cursor(cursor_path)

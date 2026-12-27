@@ -34,6 +34,7 @@ def load_pixmap(path: str, max_px: int | None = None) -> QPixmap:
     möglich). max_px = Größen-Hinweis für den Decoder (Seitenverhältnis bleibt
     erhalten, längste Seite ≤ max_px). Leeres QPixmap bei Fehler."""
     reader = QImageReader(path)
+    reader.setAutoTransform(True)          # honour EXIF orientation
     if max_px and max_px > 0:
         size = reader.size()
         if size.isValid() and max(size.width(), size.height()) > max_px:
